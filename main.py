@@ -25,6 +25,8 @@ from aiogram.types import (
 )
 from PIL import Image, ImageDraw
 
+from po_client import PocketOptionClient
+
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
 log = logging.getLogger("b2k_stable_bot")
 
@@ -59,6 +61,8 @@ MARKET_PICKS = [
 ]
 ALL_PAIRS = OTC_PAIRS + MARKET_PICKS
 TIMEFRAMES = {"S5": 5, "S15": 15, "S30": 30, "M1": 60}
+
+po_client = PocketOptionClient()
 
 
 # ───────────────────────────── Sauvegarde Persistante ─────────────────────────────
@@ -629,6 +633,55 @@ async def run_bot():
             reply_markup=lang_kb(),
         )
 
+    @dp.message(Command("autotrade"))
+    async def on_autotrade(message: Message):
+        uid = message.from_user.id if message.from_user else 0
+        uname = message.from_user.username if message.from_user else None
+        if not access.is_admin(uname) and uid not in set(store.data["authorized_ids"]):
+            return
+
+        parts = (message.text or "").split()
+        if len(parts) >= 2:
+            sub = parts[1].lower()
+            if sub in ("on", "start", "1"):
+                po_client.configure(enabled=True)
+            elif sub in ("off", "stop", "0"):
+                po_client.configure(enabled=False)
+            elif sub == "reset":
+                po_client.configure(reset_session=True)
+            elif sub == "stake" and len(parts) >= 3:
+                try:
+                    val = float(parts[2].replace(",", "."))
+                    po_client.configure(base_amount=val)
+                except ValueError:
+                    pass
+            elif sub in ("max", "trades") and len(parts) >= 3:
+                try:
+                    po_client.configure(max_trades=int(parts[2]))
+                except ValueError:
+                    pass
+            elif sub == "martingale" and len(parts) >= 3:
+                po_client.configure(martingale_enabled=parts[2].lower() in ("on", "1", "true", "yes"))
+
+        st = po_client.state
+        cfg = po_client.config
+        txt = (
+            "🤖 Auto-Trading Pocket Option\n\n"
+            f"• Etat : {'ACTIF ✅' if cfg.enabled else 'ARRETE ⏹️'}\n"
+            f"• WebSocket : {'Connecte' if po_client.is_connected else 'En attente / Reconnexion'}\n"
+            f"• Trades : {st.trades_executed}/{cfg.max_trades}\n"
+            f"• Mise de base : {cfg.base_amount:.2f} $\n"
+            f"• Prochaine mise : {st.current_stake:.2f} $\n"
+            f"• Martingale : {'ON (x' + str(cfg.martingale_multiplier) + ')' if cfg.martingale_enabled else 'OFF'}\n"
+            f"• PnL session : {st.total_profit:+.2f} $\n\n"
+            "Commandes :\n"
+            "/autotrade on | off | reset\n"
+            "/autotrade stake <1+>\n"
+            "/autotrade max <5>\n"
+            "/autotrade martingale on|off"
+        )
+        await cleaner.send_clean(bot, message.chat.id, txt)
+
     @dp.message(Command("add"))
     async def on_add(message: Message):
         uname = message.from_user.username if message.from_user else None
@@ -845,13 +898,32 @@ async def run_bot():
         slot = "buy" if card.action == "BUY" else "sell"
         photo = await get_slot_photo(bot, slot)
 
+        at_line = ""
+        if po_client.config.enabled:
+            res = await po_client.execute_signal(
+                pair=card.pair,
+                action=card.action,
+                duration_sec=TIMEFRAMES.get(tf, 60),
+            )
+            if res.get("executed"):
+                rec = res["record"]
+                at_line = (
+                    f"\n\n🤖 Auto-Trade #{rec['num']}/{po_client.config.max_trades} : "
+                    f"{rec['action']} {rec['stake']:.2f}$ -> {rec['outcome']} ({rec['pnl']:+.2f}$)\n"
+                    f"• Prochaine mise : {rec['next_stake']:.2f}$ | PnL : {po_client.state.total_profit:+.2f}$"
+                )
+                if res.get("reached_limit"):
+                    at_line += "\n⏹️ Limite de trades atteinte, auto-trading mis en pause."
+            else:
+                at_line = f"\n\n🤖 Auto-Trade : {res.get('reason', 'non execute')}"
+
         if lang == "en":
             final_txt = (
                 f"{badge}\n\n"
                 f"• Pair: {card.pair}\n"
                 f"• Timeframe: {card.tf}\n"
                 f"• Probability: {card.prob_pct}%\n"
-                f"• Trend: {card.trend_label}\n\n"
+                f"• Trend: {card.trend_label}{at_line}\n\n"
                 f"⚠️ {card.uncertainty}"
             )
         else:
@@ -860,7 +932,7 @@ async def run_bot():
                 f"• Paire : {card.pair}\n"
                 f"• Timeframe : {card.tf}\n"
                 f"• Probabilite : {card.prob_pct}%\n"
-                f"• Tendance : {card.trend_label}\n\n"
+                f"• Tendance : {card.trend_label}{at_line}\n\n"
                 f"⚠️ {card.uncertainty}"
             )
 
@@ -890,7 +962,7 @@ async def main():
     await runner.setup()
     await web.TCPSite(runner, "0.0.0.0", PORT).start()
     log.info("Serveur web démarré sur le port %s", PORT)
-    await asyncio.gather(analyzer.run(), run_bot())
+    await asyncio.gather(analyzer.run(), po_client.run_forever(), run_bot())
 
 
 if __name__ == "__main__":
