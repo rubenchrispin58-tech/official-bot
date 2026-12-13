@@ -1,4 +1,4 @@
-aiohttp
-aiogram>=3.10.0
-pillow
+aiogram>=3.10.0,<4.0.0
+aiohttp>=3.9.0,<4.0.0
+pillow>=10.0.0
 websockets>=12.0
