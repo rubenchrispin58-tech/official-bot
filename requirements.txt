@@ -1,3 +1,4 @@
 aiohttp
 aiogram>=3.10.0
 pillow
+websockets>=12.0
