@@ -19,6 +19,7 @@ import logging
 import os
 import random
 import re
+import time
 from collections import deque
 from dataclasses import dataclass, field
 from typing import Any, Callable
@@ -76,6 +77,7 @@ class OpenedOrder:
     action: str
     duration: int
     raw: dict = field(default_factory=dict)
+    latency_ms: float = 0.0   # envoi de openOrder -> confirmation Pocket Option
 
 
 @dataclass
@@ -118,6 +120,30 @@ def parse_deal(d: dict) -> OrderResult | None:
     return OrderResult(str(oid), profit, net, outcome, d)
 
 
+def validate_ssid(raw: str) -> str | None:
+    """None si le SSID a un format exploitable, sinon un message d'erreur."""
+    raw = (raw or "").strip()
+    if not raw:
+        return "SSID vide."
+    if raw.startswith("42["):
+        try:
+            arr = json.loads(raw[2:])
+        except ValueError:
+            return "Format invalide : copie le message d'auth en entier, avec des guillemets droits."
+        ok = (
+            isinstance(arr, list) and len(arr) > 1 and arr[0] == "auth"
+            and isinstance(arr[1], dict) and arr[1].get("session")
+        )
+        return None if ok else 'Format invalide : le message doit ressembler à 42["auth",{"session":"...",...}].'
+    if raw.startswith("{"):
+        try:
+            obj = json.loads(raw)
+        except ValueError:
+            return "Format invalide : JSON illisible."
+        return None if isinstance(obj, dict) and obj.get("session") else 'Format invalide : champ "session" manquant.'
+    return None if len(raw) >= 16 else "Format invalide : SSID trop court."
+
+
 def _connect_kwargs() -> dict:
     """Arguments de websockets.connect compatibles avec les versions 12 -> 15+."""
     try:
@@ -150,6 +176,9 @@ class PocketOptionWS:
         self._ws = None
         self._state = "idle"  # idle | connecting | authenticating | ready | auth_refused | disconnected
         self._stop = asyncio.Event()
+        self._wake = asyncio.Event()      # réveille la boucle (nouveau SSID / arrêt)
+        self._ssid_gen = 0
+        self._bg_tasks: set[asyncio.Task] = set()
         self._authenticated = asyncio.Event()
         self._auth_signal = asyncio.Event()   # posé quand l'auth est confirmée OU refusée
         self._auth_refused = False
@@ -254,6 +283,7 @@ class PocketOptionWS:
         }
         fut: asyncio.Future = asyncio.get_running_loop().create_future()
         self._pending_open[rid] = fut
+        t0 = time.perf_counter()
         try:
             await self._send('42["openOrder",' + json.dumps(payload, separators=(",", ":")) + "]")
             try:
@@ -268,7 +298,8 @@ class PocketOptionWS:
         oid = data.get("id")
         if oid is None:
             raise POError("Réponse d'ouverture sans identifiant d'ordre")
-        return OpenedOrder(str(oid), rid, asset, amount, action, int(duration), data)
+        latency_ms = (time.perf_counter() - t0) * 1000
+        return OpenedOrder(str(oid), rid, asset, amount, action, int(duration), data, latency_ms)
 
     async def wait_result(self, order_id: str, timeout: float) -> OrderResult:
         early = self._early_results.pop(order_id, None)
@@ -532,17 +563,19 @@ class PocketOptionWS:
         return delay * random.uniform(0.85, 1.15)
 
     async def run_forever(self) -> None:
-        if not self.ssid:
-            self._state = "idle"
-            log.error(
-                "PO_SSID manquant : client Pocket Option désactivé "
-                "(le bot Telegram continue, sans auto-trading)."
-            )
-            await self._stop.wait()
-            return
-
-        log.info("Client Pocket Option prêt - compte %s", "DEMO" if self.is_demo else "RÉEL")
+        log.info("Client Pocket Option démarré")
         while not self._stop.is_set():
+            if not self.ssid:
+                self._state = "idle"
+                log.error(
+                    "PO_SSID manquant : en attente (envoie /ssid dans Telegram "
+                    "ou ajoute la variable PO_SSID sur Render)."
+                )
+                self._wake.clear()
+                await self._wake.wait()
+                continue
+
+            gen = self._ssid_gen
             refused = False
             try:
                 await self._connect_once()
@@ -560,15 +593,40 @@ class PocketOptionWS:
                 self._authenticated.clear()
 
             self._state = "auth_refused" if refused else "disconnected"
-
             if self._stop.is_set():
                 break
-            delay = self._next_delay(refused)
-            log.info("Nouvelle tentative Pocket Option dans %.0fs", delay)
+            if self._ssid_gen != gen:
+                delay = 0.5   # nouveau SSID reçu pendant la tentative : on réessaie tout de suite
+            else:
+                delay = self._next_delay(refused)
+            log.info("Nouvelle tentative Pocket Option dans %.1fs", delay)
+            self._wake.clear()
             try:
-                await asyncio.wait_for(self._stop.wait(), delay)
+                await asyncio.wait_for(self._wake.wait(), delay)
             except asyncio.TimeoutError:
                 pass
 
+    def set_ssid(self, ssid: str) -> None:
+        """Change le SSID à chaud (en mémoire seulement) et force une reconnexion immédiate."""
+        self.ssid = ssid.strip()
+        self.is_demo = self._detect_demo()
+        self._ssid_gen += 1
+        self._backoff = BACKOFF_MIN_S
+        self._auth_backoff = 0
+        self._wake.set()
+        ws = self._ws
+        if ws is not None:
+            task = asyncio.get_running_loop().create_task(self._close_quietly(ws))
+            self._bg_tasks.add(task)
+            task.add_done_callback(self._bg_tasks.discard)
+
+    @staticmethod
+    async def _close_quietly(ws) -> None:
+        try:
+            await ws.close()
+        except Exception:
+            pass
+
     def stop(self) -> None:
         self._stop.set()
+        self._wake.set()
