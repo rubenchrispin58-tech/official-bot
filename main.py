@@ -1,5 +1,7 @@
 import asyncio
 import datetime
+import hashlib
+import hmac
 import io
 import json
 import logging
@@ -10,6 +12,7 @@ import time
 from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import parse_qsl
 
 from aiohttp import web
 from aiogram import Bot, Dispatcher, F
@@ -25,7 +28,7 @@ from aiogram.types import (
 )
 from PIL import Image, ImageDraw
 
-from po_client import POError, PocketOptionWS
+from po_client import POError, PocketOptionWS, validate_ssid
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
 log = logging.getLogger("b2k_stable_bot")
@@ -77,6 +80,12 @@ PO_ASSETS = {
     "Ethereum": "ETHUSD",
     "100 GBP": "100GBP",
     "CAC40": "F40EUR",
+    # Paires crypto du mini-app (symbole Binance -> code Pocket Option ; à vérifier sur ta plateforme)
+    "BTCUSDT": "BTCUSD",
+    "ETHUSDT": "ETHUSD",
+    "SOLUSDT": "SOLUSD",
+    "BNBUSDT": "BNBUSD",
+    "XRPUSDT": "XRPUSD",
 }
 
 
@@ -95,7 +104,10 @@ RESULT_GRACE_S = 40                                            # attente du rés
 
 # ───────────────────────────── Sauvegarde Persistante ─────────────────────────────
 def default_session() -> dict:
-    return {"opened": 0, "wins": 0, "losses": 0, "ties": 0, "unknown": 0, "pnl": 0.0, "loss_streak": 0}
+    return {
+        "opened": 0, "wins": 0, "losses": 0, "ties": 0, "unknown": 0,
+        "pnl": 0.0, "loss_streak": 0, "lat_sum": 0.0, "lat_n": 0,
+    }
 
 
 def default_autotrade() -> dict:
@@ -522,6 +534,9 @@ class AutoTrader:
         self.po = po
         self.in_flight = False
         self._tasks: set[asyncio.Task] = set()
+        self.bot: Bot | None = None                  # renseigné par run_bot()
+        self.history: deque = deque(maxlen=30)       # derniers trades (mémoire)
+        self.last_latency_ms: int | None = None
 
     # ---------- état ----------
     @property
@@ -625,6 +640,18 @@ class AutoTrader:
                 "Exact values: /stake 2 · /maxtrades 10 · /mult 2",
             ),
         ]
+        if s.get("lat_n"):
+            avg = float(s["lat_sum"]) / int(s["lat_n"])
+            lines.insert(8, f"• {tr(lang, 'Latence moy. ordre', 'Avg order latency')} : {avg:.0f} ms ({s['lat_n']})")
+        if self.po.status in ("no_ssid", "auth_refused"):
+            lines += [
+                "",
+                tr(
+                    lang,
+                    "🔑 Connecte ton compte démo : envoie /ssid puis le message d'auth Pocket Option (il sera supprimé).",
+                    "🔑 Connect your demo account: send /ssid then the Pocket Option auth message (it will be deleted).",
+                ),
+            ]
         return "\n".join(lines)
 
     def kb(self, lang: str) -> InlineKeyboardMarkup:
@@ -666,12 +693,75 @@ class AutoTrader:
         rows.append([InlineKeyboardButton(text="⬅️ Menu", callback_data="go:home")])
         return InlineKeyboardMarkup(inline_keyboard=rows)
 
+    # ---------- API du mini-app ----------
+    def snapshot(self) -> dict:
+        c, s = self.cfg, self.sess
+        n = int(s.get("lat_n", 0))
+        return {
+            "ok": True,
+            "enabled": bool(c["enabled"]),
+            "max_trades": int(c["max_trades"]),
+            "base_stake": float(c["base_stake"]),
+            "martingale": bool(c["martingale"]),
+            "mult": float(c["mult"]),
+            "next_stake": self.current_stake(),
+            "max_stake_cap": AUTO_MAX_STAKE,
+            "in_flight": self.in_flight,
+            "session": {
+                "opened": int(s["opened"]), "wins": int(s["wins"]), "losses": int(s["losses"]),
+                "ties": int(s["ties"]), "unknown": int(s.get("unknown", 0)),
+                "pnl": round(float(s["pnl"]), 2), "loss_streak": int(s["loss_streak"]),
+                "lat_avg_ms": round(float(s.get("lat_sum", 0.0)) / n) if n else None,
+            },
+            "last_latency_ms": self.last_latency_ms,
+            "po": {"status": self.po.status, "is_demo": int(self.po.is_demo)},
+            "history": list(self.history)[:15],
+            "server_time": int(time.time()),
+        }
+
+    def apply_config(self, data: dict) -> str | None:
+        """Applique max_trades / base_stake / mult / martingale. Retourne une erreur ou None."""
+        try:
+            if "max_trades" in data:
+                self.set_max_trades(int(data["max_trades"]))
+            if "base_stake" in data:
+                self.set_base_stake(float(data["base_stake"]))
+            if "mult" in data:
+                self.set_mult(float(data["mult"]))
+            if "martingale" in data:
+                if not isinstance(data["martingale"], bool):
+                    return "martingale doit être true ou false"
+                self.set_martingale(data["martingale"])
+        except (TypeError, ValueError):
+            return "Valeur invalide"
+        return None
+
+    async def submit_signal(self, chat_id: int, lang: str, pair: str, tf: str, direction: str) -> tuple[bool, str]:
+        """Signal venu du mini-app : exécuté comme un signal du bot (mêmes règles et mêmes notifications)."""
+        if pair not in PO_ASSETS or tf not in TIMEFRAMES or direction not in ("BUY", "SELL"):
+            return False, "bad_request"
+        if not self.cfg["enabled"]:
+            return False, "auto_off"
+        if self.bot is None:
+            return False, "bot_not_ready"
+        if self.in_flight:
+            return False, "in_flight"
+        if self.session_finished():
+            await self._finish_session(self.bot, chat_id, lang)
+            return False, "session_finished"
+        if not self.po.authenticated:
+            return False, "po_" + self.po.status
+        self.in_flight = True   # créneau réservé tout de suite : un 2e envoi sera refusé (in_flight)
+        self.spawn(self.bot, chat_id, lang, SignalCard(pair, tf, direction, 0.0, "", ""), reserved=True)
+        return True, "ok"
+
     # ---------- exécution ----------
     def wants_signal(self, uname: str | None) -> bool:
         return bool(self.cfg["enabled"]) and access.is_admin(uname)
 
-    def spawn(self, bot: Bot, chat_id: int, lang: str, card: SignalCard) -> None:
-        task = asyncio.create_task(self._handle_signal(bot, chat_id, lang, card))
+    def spawn(self, bot: Bot, chat_id: int, lang: str, card: SignalCard, reserved: bool = False) -> None:
+        t_signal = time.perf_counter()
+        task = asyncio.create_task(self._handle_signal(bot, chat_id, lang, card, t_signal, reserved))
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
 
@@ -682,34 +772,40 @@ class AutoTrader:
         except Exception as exc:
             log.warning("Notification Telegram impossible : %s", exc)
 
-    async def _handle_signal(self, bot: Bot, chat_id: int, lang: str, card: SignalCard) -> None:
-        if not self.cfg["enabled"]:
-            return
-        if self.in_flight:
-            await self._notify(
-                bot, chat_id,
-                tr(lang, "⏭️ Auto-trade : un trade est déjà en cours, ce signal est ignoré.",
-                   "⏭️ Auto-trade: a trade is already running, this signal is skipped."),
-            )
-            return
-        if self.session_finished():
-            await self._finish_session(bot, chat_id, lang)
-            return
-        asset = PO_ASSETS.get(card.pair)
-        if not asset:
-            await self._notify(bot, chat_id, f"⚠️ Auto-trade : {card.pair} " + tr(lang, "n'a pas de code Pocket Option.", "has no Pocket Option code."))
-            return
-
-        self.in_flight = True   # réservation immédiate (aucun await entre le test et ici)
+    async def _handle_signal(
+        self, bot: Bot, chat_id: int, lang: str, card: SignalCard, t_signal: float, reserved: bool = False
+    ) -> None:
+        # reserved=True : le créneau (in_flight) a déjà été pris par submit_signal (mini-app).
+        running = False
         try:
-            await self._trade(bot, chat_id, lang, card, asset)
+            if not self.cfg["enabled"]:
+                return
+            if self.in_flight and not reserved:
+                await self._notify(
+                    bot, chat_id,
+                    tr(lang, "⏭️ Auto-trade : un trade est déjà en cours, ce signal est ignoré.",
+                       "⏭️ Auto-trade: a trade is already running, this signal is skipped."),
+                )
+                return
+            if self.session_finished():
+                await self._finish_session(bot, chat_id, lang)
+                return
+            asset = PO_ASSETS.get(card.pair)
+            if not asset:
+                await self._notify(bot, chat_id, f"⚠️ Auto-trade : {card.pair} " + tr(lang, "n'a pas de code Pocket Option.", "has no Pocket Option code."))
+                return
+
+            self.in_flight = True   # réservation immédiate (aucun await entre le test et ici)
+            running = True
+            await self._trade(bot, chat_id, lang, card, asset, t_signal)
         except Exception:
             log.exception("Erreur inattendue pendant l'auto-trade")
             await self._notify(bot, chat_id, tr(lang, "⚠️ Auto-trade : erreur interne, voir les logs Render.", "⚠️ Auto-trade: internal error, see Render logs."))
         finally:
-            self.in_flight = False
+            if running or reserved:
+                self.in_flight = False
 
-    async def _trade(self, bot: Bot, chat_id: int, lang: str, card: SignalCard, asset: str) -> None:
+    async def _trade(self, bot: Bot, chat_id: int, lang: str, card: SignalCard, asset: str, t_signal: float) -> None:
         c = self.cfg
         if not self.po.is_demo and not ALLOW_REAL_ACCOUNT:
             c["enabled"] = False
@@ -742,6 +838,11 @@ class AutoTrader:
         s = self.sess
         s["opened"] += 1
         n = int(s["opened"])
+        total_ms = (time.perf_counter() - t_signal) * 1000
+        s["lat_sum"] = float(s.get("lat_sum", 0.0)) + order.latency_ms
+        s["lat_n"] = int(s.get("lat_n", 0)) + 1
+        self.last_latency_ms = round(order.latency_ms)
+        log.info("Auto-trade %s %s %s : latence PO %.0f ms, signal->ordre %.0f ms", card.pair, card.action, card.tf, order.latency_ms, total_ms)
         store.save()
         demo = "DEMO" if self.po.is_demo else tr(lang, "RÉEL", "REAL")
         await self._notify(
@@ -751,7 +852,9 @@ class AutoTrader:
             f"• {tr(lang, 'Sens', 'Side')} : {card.action} ({action})\n"
             f"• {tr(lang, 'Mise', 'Stake')} : {money(stake)}\n"
             f"• {tr(lang, 'Durée', 'Duration')} : {duration}s ({card.tf})\n"
-            f"• {tr(lang, 'Compte', 'Account')} : {demo}",
+            f"• {tr(lang, 'Compte', 'Account')} : {demo}\n"
+            f"• ⏱️ {tr(lang, 'Latence PO (envoi → confirmation)', 'PO latency (send → ack)')} : {order.latency_ms:.0f} ms\n"
+            f"• ⏱️ {tr(lang, 'Signal → ordre confirmé', 'Signal → order confirmed')} : {total_ms:.0f} ms",
         )
 
         try:
@@ -777,6 +880,12 @@ class AutoTrader:
             s["ties"] += 1
             head = f"➖ {tr(lang, 'ÉGALITÉ (mise remboursée)', 'TIE (stake refunded)')}"
         store.save()
+        self.history.appendleft({
+            "ts": int(time.time()), "n": n, "pair": card.pair, "tf": card.tf, "dir": card.action,
+            "stake": stake, "outcome": res.outcome if res else "unknown",
+            "net": round(res.net, 2) if res else 0.0,
+            "latency_ms": round(order.latency_ms), "total_ms": round(total_ms),
+        })
 
         finished = self.session_finished()
         lines = [
@@ -813,12 +922,133 @@ class AutoTrader:
 async def index(request: web.Request):
     html_file = Path(__file__).parent / "webapp" / "index.html"
     if html_file.exists():
-        return web.FileResponse(html_file)
+        return web.FileResponse(html_file, headers={"Cache-Control": "no-cache"})
     return web.Response(text="B2K Bot Active", content_type="text/plain")
 
 
 async def health(request: web.Request):
     return web.Response(text="OK", status=200)
+
+
+# ───────────────────────────── API du mini-app (admin uniquement) ─────────────────────────────
+def verify_init_data(init_data: str, bot_token: str, max_age_s: int = 86400) -> dict | None:
+    """Valide la signature Telegram (initData du mini-app). Retourne l'utilisateur ou None."""
+    if not init_data or not bot_token:
+        return None
+    try:
+        pairs = dict(parse_qsl(init_data, keep_blank_values=True, strict_parsing=True))
+    except ValueError:
+        return None
+    their_hash = pairs.pop("hash", "")
+    if not their_hash:
+        return None
+    check = "\n".join(f"{k}={pairs[k]}" for k in sorted(pairs))
+    secret = hmac.new(b"WebAppData", bot_token.encode(), hashlib.sha256).digest()
+    ours = hmac.new(secret, check.encode(), hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(ours, their_hash):
+        return None
+    try:
+        if time.time() - int(pairs.get("auth_date", "0")) > max_age_s:
+            return None
+        user = json.loads(pairs.get("user", "{}"))
+    except ValueError:
+        return None
+    return user if isinstance(user, dict) and user.get("id") else None
+
+
+def _auth(request: web.Request):
+    """(user, None) si c'est l'admin, sinon (None, réponse d'erreur)."""
+    user = verify_init_data(request.headers.get("X-Telegram-Init-Data", ""), BOT_TOKEN)
+    if user is None:
+        return None, web.json_response({"ok": False, "error": "Ouvre le mini-app depuis Telegram."}, status=401)
+    if not access.is_admin(user.get("username")):
+        return None, web.json_response({"ok": False, "error": "Réservé à l'admin."}, status=403)
+    return user, None
+
+
+async def _json_body(request: web.Request) -> dict | None:
+    try:
+        data = await request.json()
+    except Exception:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+async def api_auto_state(request: web.Request):
+    user, err = _auth(request)
+    if err:
+        return err
+    return web.json_response(request.app["autotrader"].snapshot())
+
+
+async def api_auto_config(request: web.Request):
+    user, err = _auth(request)
+    if err:
+        return err
+    data = await _json_body(request)
+    if data is None:
+        return web.json_response({"ok": False, "error": "JSON invalide"}, status=400)
+    at: AutoTrader = request.app["autotrader"]
+    problem = at.apply_config(data)
+    if problem:
+        return web.json_response({"ok": False, "error": problem}, status=400)
+    return web.json_response(at.snapshot())
+
+
+async def api_auto_toggle(request: web.Request):
+    user, err = _auth(request)
+    if err:
+        return err
+    data = await _json_body(request)
+    if data is None or not isinstance(data.get("on"), bool):
+        return web.json_response({"ok": False, "error": "Champ 'on' (true/false) requis"}, status=400)
+    at: AutoTrader = request.app["autotrader"]
+    problem = at.set_enabled(data["on"], access.get_lang(user["id"]))
+    if problem:
+        return web.json_response({"ok": False, "error": problem}, status=409)
+    return web.json_response(at.snapshot())
+
+
+async def api_auto_reset(request: web.Request):
+    user, err = _auth(request)
+    if err:
+        return err
+    at: AutoTrader = request.app["autotrader"]
+    at.new_session()
+    return web.json_response(at.snapshot())
+
+
+async def api_auto_ssid(request: web.Request):
+    user, err = _auth(request)
+    if err:
+        return err
+    data = await _json_body(request)
+    raw = str(data.get("ssid", "")).strip() if data else ""
+    problem = validate_ssid(raw)
+    if problem:
+        return web.json_response({"ok": False, "error": problem}, status=400)
+    if not PocketOptionWS(ssid=raw).is_demo and not ALLOW_REAL_ACCOUNT:
+        return web.json_response(
+            {"ok": False, "error": "Compte RÉEL refusé (ALLOW_REAL_ACCOUNT=1 pour l'autoriser). Utilise le compte démo."},
+            status=400,
+        )
+    request.app["autotrader"].po.set_ssid(raw)
+    return web.json_response({"ok": True})
+
+
+async def api_auto_trade(request: web.Request):
+    user, err = _auth(request)
+    if err:
+        return err
+    data = await _json_body(request)
+    if data is None:
+        return web.json_response({"ok": False, "reason": "bad_request"}, status=400)
+    at: AutoTrader = request.app["autotrader"]
+    ok, reason = await at.submit_signal(
+        int(user["id"]), access.get_lang(user["id"]),
+        str(data.get("pair", "")), str(data.get("tf", "")), str(data.get("dir", "")).upper(),
+    )
+    return web.json_response({"ok": ok, "reason": reason}, status=400 if reason == "bad_request" else 200)
 
 
 # ───────────────────────────── Claviers ─────────────────────────────
@@ -984,6 +1214,7 @@ async def run_bot(autotrader: AutoTrader):
         await asyncio.Event().wait()  # le serveur web reste actif
 
     bot = Bot(token=BOT_TOKEN)
+    autotrader.bot = bot
     dp = Dispatcher()
 
     @dp.message(CommandStart())
@@ -1091,6 +1322,43 @@ async def run_bot(autotrader: AutoTrader):
             return
         autotrader.set_mult(val)
         await send_auto_menu(message.chat.id, access.get_lang(uid))
+
+    @dp.message(Command("ssid"))
+    async def on_ssid(message: Message):
+        uid = message.from_user.id if message.from_user else 0
+        uname = message.from_user.username if message.from_user else None
+        if not access.is_admin(uname):
+            return
+        lang = access.get_lang(uid)
+        try:
+            await message.delete()   # le message contient ton identifiant de session : on l'efface
+        except Exception:
+            pass
+        parts = (message.text or "").split(None, 1)
+        if len(parts) < 2:
+            await cleaner.send_clean(bot, message.chat.id, tr(lang, "Usage : /ssid <message d'auth complet>", "Usage: /ssid <full auth message>"))
+            return
+        raw = parts[1].strip()
+        err = validate_ssid(raw)
+        if err:
+            await cleaner.send_clean(bot, message.chat.id, f"❌ {err}")
+            return
+        if not PocketOptionWS(ssid=raw).is_demo and not ALLOW_REAL_ACCOUNT:
+            await cleaner.send_clean(
+                bot, message.chat.id,
+                tr(lang, "❌ Compte RÉEL refusé (ALLOW_REAL_ACCOUNT=1 pour l'autoriser). Utilise le compte démo.",
+                   "❌ REAL account refused (set ALLOW_REAL_ACCOUNT=1 to allow it). Use the demo account."),
+            )
+            return
+        autotrader.po.set_ssid(raw)
+        await cleaner.send_clean(
+            bot, message.chat.id,
+            tr(lang,
+               "✅ SSID reçu (message supprimé). Connexion à Pocket Option en cours : ouvre /auto pour voir le statut.\n"
+               "Il reste en mémoire seulement : après un redémarrage du bot, c'est la variable PO_SSID de Render qui est utilisée.",
+               "✅ SSID received (message deleted). Connecting to Pocket Option: open /auto to see the status.\n"
+               "It is kept in memory only: after a bot restart, the PO_SSID variable from Render is used."),
+        )
 
     @dp.message(F.photo)
     async def on_photo(message: Message):
@@ -1358,16 +1626,23 @@ async def run_bot(autotrader: AutoTrader):
 
 
 async def main():
+    po = PocketOptionWS()
+    autotrader = AutoTrader(po)
     app = web.Application()
+    app["autotrader"] = autotrader
     app.router.add_get("/", index)
     app.router.add_get("/webapp", index)
     app.router.add_get("/health", health)
+    app.router.add_get("/api/auto/state", api_auto_state)
+    app.router.add_post("/api/auto/config", api_auto_config)
+    app.router.add_post("/api/auto/toggle", api_auto_toggle)
+    app.router.add_post("/api/auto/reset", api_auto_reset)
+    app.router.add_post("/api/auto/ssid", api_auto_ssid)
+    app.router.add_post("/api/auto/trade", api_auto_trade)
     runner = web.AppRunner(app)
     await runner.setup()
     await web.TCPSite(runner, "0.0.0.0", PORT).start()
     log.info("Serveur web démarré sur le port %s", PORT)
-    po = PocketOptionWS()
-    autotrader = AutoTrader(po)
     tasks = [
         asyncio.create_task(analyzer.run(), name="analyzer"),
         asyncio.create_task(run_bot(autotrader), name="telegram"),
