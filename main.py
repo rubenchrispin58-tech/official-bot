@@ -40,11 +40,12 @@ PORT = int(os.getenv("PORT", "10000"))
 WEBAPP_URL = os.getenv("WEBAPP_URL", "").strip()
 
 ADMIN_USERNAME = "b2k_ruben"
+# Seul cet ID Telegram a l'auto-trading et les commandes admin (un pseudo peut changer de main, pas un ID).
+ADMIN_ID = int(os.getenv("ADMIN_ID", "").strip() or 8557941525)
 ADMIN_URL = f"https://t.me/{ADMIN_USERNAME}"
 PROMO_CODE = "FRIENDXYZLOERADB"
 PARTNER_LINK = "https://pocket-friends.co/r/xyzloeradb"
 
-FREE_TRIALS_LIMIT = 5
 STATE_FILE = Path(__file__).parent / "bot_state.json"
 ASSETS_DIR = Path(__file__).parent / "assets"
 ASSETS_DIR.mkdir(parents=True, exist_ok=True)
@@ -303,7 +304,6 @@ cleaner = ChatCleaner()
 class AccessManager:
     def __init__(self):
         self.awaiting_photo: dict[int, str] = {}
-        self.awaiting_verify: set[int] = set()
 
     def has_saved_lang(self, uid: int) -> bool:
         return str(uid) in store.data["lang"]
@@ -315,53 +315,13 @@ class AccessManager:
         store.data["lang"][str(uid)] = lang
         store.save()
 
-    def is_admin(self, username: str | None) -> bool:
-        return bool(username and username.lstrip("@").lower() == ADMIN_USERNAME.lower())
+    def is_admin(self, uid: int | None) -> bool:
+        return uid is not None and int(uid) == ADMIN_ID
 
-    def add_user(self, target_id: int):
-        auth = set(store.data["authorized_ids"])
-        auth.add(target_id)
-        store.data["authorized_ids"] = sorted(auth)
-        store.data["pending_claims"].pop(str(target_id), None)
-        store.save()
-
-    def del_user(self, target_id: int):
-        auth = set(store.data["authorized_ids"])
-        auth.discard(target_id)
-        store.data["authorized_ids"] = sorted(auth)
-        store.save()
-
-    def submit_claim(self, uid: int, ref_code: str):
-        store.data["pending_claims"][str(uid)] = {
-            "ref_id": ref_code.strip(),
-            "declared_10": True,
-            "ts": int(time.time()),
-        }
-        store.save()
-
-    def can_generate(self, uid: int, username: str | None) -> bool:
-        if self.is_admin(username) or uid in set(store.data["authorized_ids"]):
-            return True
-        used = int(store.data["used_trials"].get(str(uid), 0))
-        return used < FREE_TRIALS_LIMIT
-
-    def consume_trial(self, uid: int, username: str | None):
-        if not self.is_admin(username) and uid not in set(store.data["authorized_ids"]):
-            k = str(uid)
-            store.data["used_trials"][k] = int(store.data["used_trials"].get(k, 0)) + 1
-            store.save()
-
-    def status_text(self, uid: int, username: str | None, lang: str) -> str:
-        if self.is_admin(username):
-            return "Illimite (Admin)" if lang == "fr" else "Unlimited (Admin)"
-        if uid in set(store.data["authorized_ids"]):
-            return "Actif (10$ verifie)" if lang == "fr" else "Active ($10 verified)"
-        if str(uid) in store.data["pending_claims"]:
-            return "En attente de validation admin" if lang == "fr" else "Pending admin check"
-        left = max(0, FREE_TRIALS_LIMIT - int(store.data["used_trials"].get(str(uid), 0)))
-        if lang == "en":
-            return f"{left} free trial(s) left out of {FREE_TRIALS_LIMIT}"
-        return f"{left} essai(s) gratuit(s) restant(s) sur {FREE_TRIALS_LIMIT}"
+    def status_text(self, uid: int, lang: str) -> str:
+        if self.is_admin(uid):
+            return "Admin"
+        return "Signaux de test gratuits" if lang == "fr" else "Free test signals"
 
 
 access = AccessManager()
@@ -825,8 +785,8 @@ class AutoTrader:
                 log.exception("Erreur dans la boucle automatique")
 
     # ---------- exécution ----------
-    def wants_signal(self, uname: str | None) -> bool:
-        return bool(self.cfg["enabled"]) and access.is_admin(uname)
+    def wants_signal(self, uid: int | None) -> bool:
+        return bool(self.cfg["enabled"]) and access.is_admin(uid)
 
     def spawn(self, bot: Bot, chat_id: int, lang: str, card: SignalCard, reserved: bool = False) -> None:
         t_signal = time.perf_counter()
@@ -1030,7 +990,7 @@ def _auth(request: web.Request):
     user = verify_init_data(request.headers.get("X-Telegram-Init-Data", ""), BOT_TOKEN)
     if user is None:
         return None, web.json_response({"ok": False, "error": "Ouvre le mini-app depuis Telegram."}, status=401)
-    if not access.is_admin(user.get("username")):
+    if not access.is_admin(user["id"]):
         return None, web.json_response({"ok": False, "error": "Réservé à l'admin."}, status=403)
     return user, None
 
@@ -1145,7 +1105,6 @@ def home_kb(lang: str, is_admin: bool = False) -> InlineKeyboardMarkup:
         rows.extend([
             [
                 InlineKeyboardButton(text="💎 Account", callback_data="go:account"),
-                InlineKeyboardButton(text="✅ Verify $10", callback_data="go:verify10"),
             ],
             [
                 InlineKeyboardButton(text="🔗 Link & Promo", url=PARTNER_LINK),
@@ -1161,7 +1120,6 @@ def home_kb(lang: str, is_admin: bool = False) -> InlineKeyboardMarkup:
         rows.extend([
             [
                 InlineKeyboardButton(text="💎 Mon compte", callback_data="go:account"),
-                InlineKeyboardButton(text="✅ Verifier 10$", callback_data="go:verify10"),
             ],
             [
                 InlineKeyboardButton(text="🔗 Lien & Promo", url=PARTNER_LINK),
@@ -1251,29 +1209,13 @@ def start_welcome_text(lang: str) -> str:
     if lang == "en":
         return (
             "✨ B2K Signal Engine\n\n"
-            "• 5 free trials included\n\n"
+            "• TEST signals: directions are random, for trying the bot only\n\n"
             "⚠️ Every signal carries risk and is not 100% guaranteed."
         )
     return (
         "✨ B2K Signal Engine\n\n"
-        "• 5 essais gratuits inclus\n\n"
+        "• Signaux de TEST : le sens est aléatoire, juste pour essayer le bot\n\n"
         "⚠️ Tout signal comporte des risques et n'est pas garanti a 100%."
-    )
-
-
-def locked_signup_text(lang: str) -> str:
-    if lang == "en":
-        return (
-            "🔒 Free trials finished (5/5 used)\n\n"
-            f"• Link: {PARTNER_LINK}\n"
-            f"• Promo code: {PROMO_CODE}\n"
-            "• Deposit $10 on the account created via the partner link, then use 'Verify $10'."
-        )
-    return (
-        "🔒 Essais gratuits termines (5/5 utilises)\n\n"
-        f"• Lien : {PARTNER_LINK}\n"
-        f"• Code promo : {PROMO_CODE}\n"
-        "• Inclus 10$ sur le compte inscrit avec le lien partenaire, puis utilise 'Verifier 10$'."
     )
 
 
@@ -1287,24 +1229,13 @@ async def run_bot(autotrader: AutoTrader):
     autotrader.bot = bot
     dp = Dispatcher()
 
-    # Bot privé : les signaux étant aléatoires, seul l'admin peut l'utiliser.
-    async def admin_only(handler, event, data):
-        user = event.from_user
-        if access.is_admin(user.username if user else None):
-            return await handler(event, data)
-        await event.answer("🔒 Bot privé.")
-
-    dp.message.outer_middleware(admin_only)
-    dp.callback_query.outer_middleware(admin_only)
-
     @dp.message(CommandStart())
     async def on_start(message: Message):
         uid = message.from_user.id if message.from_user else 0
-        access.awaiting_verify.discard(uid)
         if access.has_saved_lang(uid):
             lang = access.get_lang(uid)
             photo = await get_slot_photo(bot, "menu")
-            await cleaner.send_photo_clean(bot, message.chat.id, photo, start_welcome_text(lang), reply_markup=home_kb(lang, access.is_admin(message.from_user.username if message.from_user else None)))
+            await cleaner.send_photo_clean(bot, message.chat.id, photo, start_welcome_text(lang), reply_markup=home_kb(lang, access.is_admin(uid)))
             return
         await cleaner.send_clean(
             bot,
@@ -1312,32 +1243,6 @@ async def run_bot(autotrader: AutoTrader):
             "🌐 Choisis une langue / Choose a language :",
             reply_markup=lang_kb(),
         )
-
-    @dp.message(Command("add"))
-    async def on_add(message: Message):
-        uname = message.from_user.username if message.from_user else None
-        if not access.is_admin(uname):
-            return
-        parts = (message.text or "").split()
-        if len(parts) < 2 or not parts[1].lstrip("-").isdigit():
-            await cleaner.send_clean(bot, message.chat.id, "Usage : /add <ID>")
-            return
-        target_id = int(parts[1])
-        access.add_user(target_id)
-        await cleaner.send_clean(bot, message.chat.id, f"✅ ID {target_id} ajoute.")
-
-    @dp.message(Command("del"))
-    async def on_del(message: Message):
-        uname = message.from_user.username if message.from_user else None
-        if not access.is_admin(uname):
-            return
-        parts = (message.text or "").split()
-        if len(parts) < 2 or not parts[1].lstrip("-").isdigit():
-            await cleaner.send_clean(bot, message.chat.id, "Usage : /del <ID>")
-            return
-        target_id = int(parts[1])
-        access.del_user(target_id)
-        await cleaner.send_clean(bot, message.chat.id, f"🗑️ ID {target_id} retire.")
 
     async def send_auto_menu(chat_id: int, lang: str, edit_id: int | None = None) -> None:
         text, kb = autotrader.menu_text(lang), autotrader.kb(lang)
@@ -1359,16 +1264,14 @@ async def run_bot(autotrader: AutoTrader):
     @dp.message(Command("auto"))
     async def on_auto(message: Message):
         uid = message.from_user.id if message.from_user else 0
-        uname = message.from_user.username if message.from_user else None
-        if not access.is_admin(uname):
+        if not access.is_admin(uid):
             return
         await send_auto_menu(message.chat.id, access.get_lang(uid))
 
     @dp.message(Command("stake"))
     async def on_stake(message: Message):
         uid = message.from_user.id if message.from_user else 0
-        uname = message.from_user.username if message.from_user else None
-        if not access.is_admin(uname):
+        if not access.is_admin(uid):
             return
         val = first_number(message)
         if val is None:
@@ -1380,8 +1283,7 @@ async def run_bot(autotrader: AutoTrader):
     @dp.message(Command("maxtrades"))
     async def on_maxtrades(message: Message):
         uid = message.from_user.id if message.from_user else 0
-        uname = message.from_user.username if message.from_user else None
-        if not access.is_admin(uname):
+        if not access.is_admin(uid):
             return
         val = first_number(message)
         if val is None:
@@ -1393,8 +1295,7 @@ async def run_bot(autotrader: AutoTrader):
     @dp.message(Command("mult"))
     async def on_mult(message: Message):
         uid = message.from_user.id if message.from_user else 0
-        uname = message.from_user.username if message.from_user else None
-        if not access.is_admin(uname):
+        if not access.is_admin(uid):
             return
         val = first_number(message)
         if val is None:
@@ -1405,6 +1306,9 @@ async def run_bot(autotrader: AutoTrader):
 
     async def connect_po(message: Message, raw: str) -> None:
         """Reçoit la clé copiée depuis Safari, se connecte et dit clairement si ça marche."""
+        if not access.is_admin(message.from_user.id if message.from_user else None):
+            await message.answer("🔒 Réservé à l'admin. N'envoie jamais cette clé à quelqu'un : elle ouvre ton compte.")
+            return
         cid = message.chat.id
         lang = access.get_lang(message.from_user.id)
         try:
@@ -1442,6 +1346,8 @@ async def run_bot(autotrader: AutoTrader):
 
     @dp.message(Command("ssid"))
     async def on_ssid(message: Message):
+        if not access.is_admin(message.from_user.id if message.from_user else None):
+            return
         parts = (message.text or "").split(None, 1)
         if len(parts) < 2:
             await cleaner.send_clean(bot, message.chat.id, "Colle ici la clé copiée depuis Safari.")
@@ -1456,11 +1362,10 @@ async def run_bot(autotrader: AutoTrader):
     @dp.message(F.photo)
     async def on_photo(message: Message):
         uid = message.from_user.id if message.from_user else 0
-        uname = message.from_user.username if message.from_user else None
         slot = access.awaiting_photo.pop(uid, None)
         if not slot:
             return
-        if not access.is_admin(uname):
+        if not access.is_admin(uid):
             await cleaner.send_clean(bot, message.chat.id, "Commande reservee a l'admin.")
             return
         largest = message.photo[-1]
@@ -1474,37 +1379,17 @@ async def run_bot(autotrader: AutoTrader):
     @dp.message(F.text)
     async def on_text(message: Message):
         uid = message.from_user.id if message.from_user else 0
-        uname = message.from_user.username if message.from_user else None
         lang = access.get_lang(uid)
         txt = (message.text or "").strip()
 
         slot = parse_photo_cmd(txt)
         if slot:
-            if not access.is_admin(uname):
+            if not access.is_admin(uid):
                 return
             access.awaiting_photo[uid] = slot
             await cleaner.send_clean(bot, message.chat.id, f"📷 Envoie la photo pour '{slot}' maintenant.")
             return
 
-        if uid in access.awaiting_verify:
-            access.awaiting_verify.discard(uid)
-            access.submit_claim(uid, txt)
-            try:
-                await bot.send_message(
-                    chat_id=uid,
-                    text=(
-                        f"📩 Demande enregistree pour ID {uid} (ref: {txt}) — 10$ declares via lien partenaire.\n"
-                        f"Valide avec : /add {uid}"
-                    ),
-                )
-            except Exception:
-                pass
-            msg_ok = (
-                "✅ Demande envoyee. L'admin verifiera ton compte inscrit via le lien partenaire et les 10$."
-                if lang == "fr"
-                else "✅ Request sent. Admin will check your partner-link account and the $10 deposit."
-            )
-            await cleaner.send_clean(bot, message.chat.id, msg_ok, reply_markup=back_home_kb(lang))
 
     @dp.callback_query(F.data.startswith("lang:"))
     async def cb_lang(callback: CallbackQuery):
@@ -1514,12 +1399,11 @@ async def run_bot(autotrader: AutoTrader):
         access.set_lang(uid, lang)
         await callback.answer()
         photo = await get_slot_photo(bot, "menu")
-        await cleaner.send_photo_clean(bot, cid, photo, start_welcome_text(lang), reply_markup=home_kb(lang, access.is_admin(callback.from_user.username)))
+        await cleaner.send_photo_clean(bot, cid, photo, start_welcome_text(lang), reply_markup=home_kb(lang, access.is_admin(uid)))
 
     @dp.callback_query(F.data.startswith("go:"))
     async def cb_go(callback: CallbackQuery):
         uid = callback.from_user.id
-        uname = callback.from_user.username
         cid = callback.message.chat.id
         lang = access.get_lang(uid)
         dest = callback.data.split(":", 1)[1]
@@ -1529,51 +1413,30 @@ async def run_bot(autotrader: AutoTrader):
             await cleaner.send_clean(bot, cid, "🌐 Choisis une langue / Choose a language :", reply_markup=lang_kb())
         elif dest == "home":
             photo = await get_slot_photo(bot, "menu")
-            await cleaner.send_photo_clean(bot, cid, photo, start_welcome_text(lang), reply_markup=home_kb(lang, access.is_admin(uname)))
-        elif dest == "verify10":
-            access.awaiting_verify.add(uid)
-            vtxt = (
-                f"✅ Verification 10$ & lien partenaire\n\n"
-                f"1. Inscris-toi via le lien : {PARTNER_LINK}\n"
-                f"2. Code promo : {PROMO_CODE}\n"
-                f"3. Assure-toi d'avoir 10$ sur le compte.\n"
-                f"Envoie maintenant ton ID/email de compte pour validation."
-                if lang == "fr"
-                else f"✅ $10 & Partner Link Check\n\n"
-                f"1. Register via link: {PARTNER_LINK}\n"
-                f"2. Promo code: {PROMO_CODE}\n"
-                f"3. Make sure $10 is in the account.\n"
-                f"Send your account ID or email now for verification."
-            )
-            await cleaner.send_clean(bot, cid, vtxt, reply_markup=back_home_kb(lang))
+            await cleaner.send_photo_clean(bot, cid, photo, start_welcome_text(lang), reply_markup=home_kb(lang, access.is_admin(uid)))
         elif dest == "market":
-            if not access.can_generate(uid, uname):
-                await cleaner.send_clean(bot, cid, locked_signup_text(lang), reply_markup=back_home_kb(lang))
-                return
             prompt = "📊 Choose a market:" if lang == "en" else "📊 Choisis le marche :"
             await cleaner.send_clean(bot, cid, prompt, reply_markup=market_kb(lang))
         elif dest == "account":
-            st = access.status_text(uid, uname, lang)
+            st = access.status_text(uid, lang)
             if lang == "en":
                 txt = f"💎 Account\n• ID: {uid}\n• Status: {st}\n• Promo: {PROMO_CODE}\n• Link: {PARTNER_LINK}"
             else:
                 txt = f"💎 Mon compte\n• ID : {uid}\n• Statut : {st}\n• Promo : {PROMO_CODE}\n• Lien : {PARTNER_LINK}"
             await cleaner.send_clean(bot, cid, txt, reply_markup=back_home_kb(lang))
-        elif dest == "activate":
-            await cleaner.send_clean(bot, cid, locked_signup_text(lang), reply_markup=back_home_kb(lang))
         elif dest == "faq":
             utc_now = datetime.datetime.now(datetime.timezone.utc).strftime("%H:%M:%S")
             if lang == "en":
                 txt = (
                     "❓ FAQ & Market Guide\n\n"
-                    "• Engine mix: 80% technical analysis + 20% random component aligned with market trend.\n"
+                    "• TEST signals: simulated prices and random direction, no real market analysis.\n"
                     f"• Server time (UTC): {utc_now}\n"
                     "• Risk guide: keep position sizes controlled, avoid chasing losses, and remember no signal is 100% guaranteed."
                 )
             else:
                 txt = (
                     "❓ FAQ & Guide Marche\n\n"
-                    "• Logique : 80% d'analyse technique + 20% de composante aleatoire selon la tendance du marche.\n"
+                    "• Signaux de TEST : prix simulés et sens aléatoire, aucune vraie analyse du marché.\n"
                     f"• Heure de reference (UTC) : {utc_now}\n"
                     "• Repere : garde des mises raisonnables, ne force pas apres une perte, et garde a l'esprit qu'aucun signal n'est garanti a 100%."
                 )
@@ -1613,17 +1476,10 @@ async def run_bot(autotrader: AutoTrader):
     @dp.callback_query(F.data.startswith("gen:"))
     async def cb_gen(callback: CallbackQuery):
         uid = callback.from_user.id
-        uname = callback.from_user.username
         cid = callback.message.chat.id
         lang = access.get_lang(uid)
 
-        if not access.can_generate(uid, uname):
-            await callback.answer()
-            await cleaner.send_clean(bot, cid, locked_signup_text(lang), reply_markup=back_home_kb(lang))
-            return
-
         _, pair, tf = callback.data.split(":", 2)
-        access.consume_trial(uid, uname)
         await callback.answer()
 
         wait_txt = "⏳ Wait for the signal, bro • • •" if lang == "en" else "⏳ Attends le signal, frere • • •"
@@ -1632,7 +1488,7 @@ async def run_bot(autotrader: AutoTrader):
             return
         await asyncio.sleep(0.7)
 
-        scan_txt = f"🔍 Analyzing {pair} [{tf}] • • •" if lang == "en" else f"🔍 Analyse de {pair} [{tf}] • • •"
+        scan_txt = f"🎲 Random draw {pair} [{tf}] • • •" if lang == "en" else f"🎲 Tirage {pair} [{tf}] • • •"
         msg = await cleaner.edit_clean(bot, cid, msg.message_id, scan_txt)
         if not msg:
             return
@@ -1648,32 +1504,27 @@ async def run_bot(autotrader: AutoTrader):
                 f"{badge}\n\n"
                 f"• Pair: {card.pair}\n"
                 f"• Timeframe: {card.tf}\n"
-                f"• Probability: {card.prob_pct}%\n"
-                f"• Trend: {card.trend_label}\n\n"
-                f"⚠️ {card.uncertainty}"
+                "\n🎲 TEST signal: random direction, simulated prices. Do not stake real money on it."
             )
         else:
             final_txt = (
                 f"{badge}\n\n"
                 f"• Paire : {card.pair}\n"
                 f"• Timeframe : {card.tf}\n"
-                f"• Probabilite : {card.prob_pct}%\n"
-                f"• Tendance : {card.trend_label}\n\n"
-                f"⚠️ {card.uncertainty}"
+                "\n🎲 Signal de TEST : sens aléatoire, prix simulés. Ne mise pas d'argent réel dessus."
             )
 
         await cleaner.send_photo_clean(bot, cid, photo, final_txt, reply_markup=result_kb(pair, tf, lang))
 
         # Auto-trading : le signal de l'admin part directement sur Pocket Option (sans confirmation).
-        if autotrader.wants_signal(uname):
+        if autotrader.wants_signal(uid):
             autotrader.spawn(bot, cid, lang, card)
 
     @dp.callback_query(F.data.startswith("at:"))
     async def cb_auto(callback: CallbackQuery):
         uid = callback.from_user.id
-        uname = callback.from_user.username
         lang = access.get_lang(uid)
-        if not access.is_admin(uname):
+        if not access.is_admin(uid):
             await callback.answer(tr(lang, "Réservé à l'admin.", "Admin only."), show_alert=True)
             return
         cid = callback.message.chat.id

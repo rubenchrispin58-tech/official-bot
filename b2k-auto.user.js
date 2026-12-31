@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         B2K Auto Pocket Option (démo)
 // @description  Auto-trading sur le compte DÉMO Pocket Option. Signaux aléatoires.
-// @version      1.1.0
+// @version      1.1.1
 // @match        https://pocketoption.com/*
 // @match        https://*.pocketoption.com/*
 // @match        https://po.trade/*
@@ -48,6 +48,8 @@
     }
     if (typeof data === "string" && data.startsWith('42["auth"')) {
       const payload = JSON.parse(data.slice(2))[1] || {};
+      // La page ouvre aussi d'autres connexions (chat, événements) : seule celle du trading a isDemo.
+      if (payload.isDemo == null) return;
       info.demo = Number(payload.isDemo) === 1;
       info.auth = data;
       current = info;
