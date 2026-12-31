@@ -156,6 +156,7 @@ nav .live .led{display:block}
     <div class="seg" id="seg"></div>
     <div id="chips"></div>
     <div class="seg" id="tfs"></div>
+    <div class="seg" id="srcSeg" style="margin-top:10px"><button data-s="real">Prix réels</button><button data-s="sim">Simulation</button></div>
     <button class="btn" id="run">Obtenir un signal</button>
 
     <div class="result" aria-live="polite">
@@ -170,7 +171,7 @@ nav .live .led{display:block}
       <div>Signaux en continu<small>Relance dès que le précédent est terminé</small></div>
       <label class="sw"><input type="checkbox" id="swLoop" aria-label="Signaux en continu"><i></i></label>
     </div>
-    <p class="warnbox">Signaux de test. Les prix OTC sont simulés par l'app, ce ne sont pas ceux de Pocket Option. Ne mise pas d'argent réel dessus.</p>
+    <p class="warnbox" id="srcInfo"></p>
   </section>
 
   <section class="tab" id="tab-auto">
@@ -186,6 +187,14 @@ nav .live .led{display:block}
       <div class="under"><span id="stripTxt"></span></div>
       <p id="atNote"></p>
       <button class="btn" id="go">Lancer l'auto-trading</button>
+
+      <h2>Moteur</h2>
+      <div class="seg" id="engSeg"><button data-e="random">Hasard</button><button data-e="real">Analyse</button></div>
+      <p class="mut" id="engInfo" style="margin:10px 0"></p>
+      <div class="set"><div>Hasard</div><b class="num" id="stR"></b></div>
+      <div class="set"><div>Analyse</div><b class="num" id="stA"></b></div>
+      <button class="btn quiet" id="testBtn">Tester l'analyse sur le passé</button>
+      <div id="testOut" style="margin-top:12px" hidden></div>
 
       <h2>Réglages</h2>
       <div class="set"><label for="cfgPair">Paire</label><select id="cfgPair"></select></div>
@@ -205,7 +214,7 @@ nav .live .led{display:block}
       <textarea id="ssid" aria-label="Clé du compte démo" placeholder='42["auth",...]' autocomplete="off" autocapitalize="off" spellcheck="false"></textarea>
       <button class="btn alt" id="ssidBtn">Connecter</button>
       <button class="btn quiet" id="resetBtn">Remettre les compteurs à zéro</button>
-      <p class="warnbox">Le sens des trades est tiré au hasard. Sur la durée, un tirage au hasard perd : garde le compte démo.</p>
+      <p class="warnbox">Aucun des deux moteurs n'a prouvé qu'il gagne. Garde le compte démo tant que les chiffres ne sont pas solides.</p>
     </div>
   </section>
 
@@ -278,10 +287,11 @@ const prefs = rd(PREF, {});
 const S = {
   pair: ALL_PAIRS.some(p => p.id === prefs.pair) ? prefs.pair : "EUR/USD OTC",
   tf: TFS[prefs.tf] ? prefs.tf : "S15",
-  tab: "signal", busy: false, loop: false,
+  tab: "signal", busy: false, loop: false, src: prefs.src === "sim" ? "sim" : "real",
   a: null, series: [], lastPx: null,
   srv: null, srvState: "unknown", rtt: null, polling: false, resetArm: 0, jResetArm: 0
 };
+const savePrefs = () => wr(PREF, { pair: S.pair, tf: S.tf, src: S.src });
 const getPair = id => ALL_PAIRS.find(x => x.id === id) || ALL_PAIRS[0];
 const isOtc = id => getPair(id).otc;
 
@@ -318,7 +328,20 @@ function stepOtc(id) {
   arr.push(next); if (arr.length > 120) arr.shift();
   return next;
 }
+/* vraies bougies Pocket Option, par le bot */
+const realCache = {};
+const useReal = p => S.src === "real" && isOtc(p);
+async function market(p, tf, fresh) {
+  const k = p + tf, hit = realCache[k];
+  if (hit && Date.now() - hit.at < (fresh ? 1500 : tf === "S5" ? 4000 : 10000)) return hit.data;
+  const r = await fetch(`/api/market?pair=${encodeURIComponent(p)}&tf=${tf}`, { headers: { "X-Telegram-Init-Data": (tg && tg.initData) || "" } });
+  const d = await r.json().catch(() => null);
+  if (!d || !d.ok) throw new Error(r.status === 401 ? "Ouvre l'app depuis Telegram pour voir les prix réels." : "Prix réels indisponibles pour le moment. Tu peux passer en simulation.");
+  realCache[k] = { at: Date.now(), data: d };
+  return d;
+}
 async function getPrice(p) {
+  if (useReal(p)) return (await market(p, "S5")).price;
   if (isOtc(p)) return stepOtc(p);
   return +(await api("/ticker/price?symbol=" + p)).price;
 }
@@ -384,14 +407,19 @@ function renderSelectors() {
   const list = grp === "otc" ? OTC_PAIRS : CRYPTO_PAIRS;
   $("#chips").innerHTML = list.map(p => `<button class="${p.id === S.pair ? "on" : ""}" data-p="${esc(p.id)}">${esc(p.label)}</button>`).join("");
   $("#tfs").innerHTML = Object.keys(TFS).map(t => `<button class="${t === S.tf ? "on" : ""}" data-t="${t}">${t}</button>`).join("");
+  $("#srcSeg").hidden = grp !== "otc";
+  $$("#srcSeg button").forEach(b => { b.classList.toggle("on", b.dataset.s === S.src); b.onclick = () => { hap(); S.src = b.dataset.s; selectPair(S.pair); }; });
+  $("#srcInfo").textContent = grp !== "otc" ? "Prix en direct de Binance. Méthode en test : ne mise pas d'argent réel dessus."
+    : S.src === "real" ? "Vrais prix Pocket Option. La méthode est en test, alors entraîne-toi en démo."
+    : "Prix simulés par l'app, pas ceux de Pocket Option. Ne mise pas d'argent réel dessus.";
   $("#pairLbl").textContent = getPair(S.pair).label + (grp === "otc" ? " OTC" : "");
   $$("#seg [data-g]").forEach(b => b.onclick = () => { hap(); selectPair((b.dataset.g === "otc" ? OTC_PAIRS : CRYPTO_PAIRS)[0].id); });
   $$("#chips [data-p]").forEach(b => b.onclick = () => { hap(); selectPair(b.dataset.p); });
-  $$("#tfs [data-t]").forEach(b => b.onclick = () => { hap(); S.tf = b.dataset.t; S.a = null; wr(PREF, { pair: S.pair, tf: S.tf }); renderSelectors(); renderResult(); });
+  $$("#tfs [data-t]").forEach(b => b.onclick = () => { hap(); S.tf = b.dataset.t; S.a = null; savePrefs(); renderSelectors(); renderResult(); });
 }
 function selectPair(id) {
   S.pair = id; S.a = null; S.lastPx = null; S.series = [];
-  wr(PREF, { pair: S.pair, tf: S.tf });
+  savePrefs();
   renderSelectors(); renderResult(); seedSeries();
 }
 
@@ -409,7 +437,7 @@ function drawSpark() {
 }
 async function seedSeries() {
   const id = S.pair; let arr = [];
-  try { arr = isOtc(id) ? otcSim[id].slice(-60) : (await api(`/klines?symbol=${id}&interval=1m&limit=60`)).map(k => +k[4]); } catch (e) {}
+  try { arr = useReal(id) ? (await market(id, S.tf)).closes : isOtc(id) ? otcSim[id].slice(-60) : (await api(`/klines?symbol=${id}&interval=1m&limit=60`)).map(k => +k[4]); } catch (e) {}
   if (id === S.pair && !S.series.length) { S.series = arr; drawSpark(); }
 }
 
@@ -430,7 +458,7 @@ function renderResult(note) {
   $("#needle").style.left = (50 + clamp(a.score) * 48).toFixed(1) + "%";
   v.className = "verdict " + cls;
   v.textContent = cls === "up" ? "▲ BUY" : cls === "dn" ? "▼ SELL" : "Pas de signal";
-  $("#score").textContent = `${s > 0 ? "+" : ""}${s}`;
+  $("#score").textContent = useReal(S.pair) ? "" : `${s > 0 ? "+" : ""}${s}`;
   const set = (i, t, c) => { cells[i].textContent = t; cells[i].className = c || ""; };
   set(0, a.r.toFixed(1), a.r < 35 ? "up" : a.r > 65 ? "dn" : "");
   set(1, a.mh > 0 ? "hausse" : "baisse", a.mh > 0 ? "up" : "dn");
@@ -539,6 +567,10 @@ function renderAuto() {
   $("#atNote").textContent = d.current ? "En cours : " + d.current : d.enabled ? "Auto-trading actif" : "Auto-trading arrêté";
   const go = $("#go"); go.textContent = d.enabled ? "Arrêter l'auto-trading" : "Lancer l'auto-trading"; go.className = "btn" + (d.enabled ? " stop" : "");
   $("#tabAutoBtn").classList.toggle("live", d.enabled);
+  $$("#engSeg button").forEach(b => b.classList.toggle("on", b.dataset.e === d.engine));
+  $("#engInfo").textContent = d.engine === "real" ? "Lit les vraies bougies Pocket Option et attend un signal clair. Il trade donc moins souvent." : "Tire le sens au hasard et enchaîne les trades.";
+  const stat = ([w, l, p]) => `${w} / ${w + l} gagnés, ${money(p, true)}`;
+  $("#stR").textContent = stat(d.stats.random); $("#stA").textContent = stat(d.stats.real);
   const sel = $("#cfgPair"); if (document.activeElement !== sel) sel.value = d.pair;
   $$("#cfgTf button").forEach(b => b.classList.toggle("on", b.dataset.v === d.tf));
   $("#vMax").textContent = n; $("#vStake").textContent = money(d.base_stake); $("#vLoss").textContent = money(d.loss_limit);
@@ -557,12 +589,17 @@ async function run(fromAuto) {
   if (S.busy) return;
   S.busy = true; $("#run").disabled = true; S.a = null; renderResult();
   try {
-    const a = analyze(await getCloses(S.pair, S.tf));
+    let a, state = "";
+    if (useReal(S.pair)) {
+      const d = await market(S.pair, S.tf, true);
+      a = { score: d.side * 0.6, px: d.price, r: d.rsi, mh: d.macd, b: { lo: d.low, mid: d.mid, hi: d.high }, f9: d.fast, s21: d.slow };
+      state = "Marché : " + d.label.replace(/^\S+ /, "") + ".";
+    } else a = analyze(await getCloses(S.pair, S.tf));
     S.busy = false;
     if (!a) { renderResult("Pas assez de données pour cette paire / ce timeframe."); return; }
     a.pair = S.pair; a.tf = S.tf; a.dir = a.score > 0 ? "BUY" : "SELL";
     S.a = a;
-    let note = "";
+    let note = state;
     if (Math.abs(a.score) >= 0.1) {
       if (hasPending()) note = "Un signal est déjà en cours de mesure pour cette paire et ce timeframe.";
       else {
@@ -574,7 +611,7 @@ async function run(fromAuto) {
     renderResult(note); renderStats();
     if (!fromAuto) hap("light");
   } catch (e) {
-    S.busy = false; renderResult("Connexion impossible pour le moment. Réessaie dans quelques secondes.");
+    S.busy = false; renderResult(/réels/.test(e.message) ? e.message : "Connexion impossible pour le moment. Réessaie dans quelques secondes.");
   } finally { S.busy = false; $("#run").disabled = false; $("#meter").classList.remove("busy"); }
 }
 
@@ -584,10 +621,12 @@ async function tick() {
     const pb = $("#price");
     if (S.lastPx != null && px !== S.lastPx) pb.className = "num " + (px > S.lastPx ? "up" : "dn");
     S.lastPx = px; pb.textContent = fmt(px);
-    S.series.push(px); if (S.series.length > 90) S.series.shift(); drawSpark();
-    $("#src").textContent = isOtc(S.pair) ? "Prix simulés" : "Prix Binance";
+    if (useReal(S.pair)) S.series = [...(await market(S.pair, S.tf)).closes, px];
+    else { S.series.push(px); if (S.series.length > 90) S.series.shift(); }
+    drawSpark();
+    $("#src").textContent = useReal(S.pair) ? "Prix réels" : isOtc(S.pair) ? "Prix simulés" : "Prix Binance";
     $("#liveDot").classList.remove("off");
-  } catch (e) { $("#src").textContent = "Connexion…"; $("#liveDot").classList.add("off"); }
+  } catch (e) { $("#src").textContent = useReal(S.pair) ? "Prix indisponibles" : "Connexion..."; $("#liveDot").classList.add("off"); }
   const now = Date.now();
   const due = journal.filter(j => j.status === "pending" && now >= j.t + TFS[j.tf] * 1000);
   if (due.length) {
@@ -631,10 +670,23 @@ async function post(path, body, okMsg) {
 }
 const cfg = body => post("/api/auto/config", body);
 $("#go").onclick = () => { if (!S.srv) return; hap("medium"); post("/api/auto/toggle", { on: !S.srv.enabled }); };
-$("#cfgPair").innerHTML = OTC_PAIRS.map(p => `<option value="${esc(p.id)}">${esc(p.label)}</option>`).join("");
+$("#cfgPair").innerHTML = [...OTC_PAIRS, { id: "ALL", label: "Toutes" }].map(p => `<option value="${esc(p.id)}">${esc(p.label)}</option>`).join("");
 $("#cfgPair").onchange = e => { hap(); e.target.blur(); cfg({ pair: e.target.value }); };
 $("#cfgTf").innerHTML = Object.keys(TFS).map(t => `<button data-v="${t}">${t}</button>`).join("");
 $$("#cfgTf button").forEach(b => b.onclick = () => { hap(); cfg({ tf: b.dataset.v }); });
+$$("#engSeg button").forEach(b => b.onclick = () => { hap(); cfg({ engine: b.dataset.e }); });
+$("#testBtn").onclick = async () => {
+  const b = $("#testBtn"), o = $("#testOut");
+  b.disabled = true; b.textContent = "Test en cours, environ une minute..."; o.hidden = true;
+  try {
+    const { data: r } = await srv("/api/auto/test", {});
+    o.hidden = false;
+    o.innerHTML = r && r.ok ? `<div class="set"><div>Vraies bougies<small>${esc(r.tf)}, ${r.rows.length} paire(s)</small></div><b class="num">${r.bars}</b></div>
+      <div class="set"><div>Trades gagnés<small>Il faut plus de ${(r.need * 100).toFixed(1)} %</small></div><b class="num ${r.rate > r.need ? "up" : "dn"}">${(r.rate * 100).toFixed(1)} % de ${r.trades}</b></div>
+      <div class="set"><div>Résultat à 1$ par trade</div><b class="num ${sign(r.net)}">${money(r.net, true)}</b></div><p class="warnbox" style="margin-top:0">${esc(r.text)}</p>` : `<p class="warnbox">${esc((r && r.error) || "Test impossible.")}</p>`;
+  } catch (e) { toast("Le bot ne répond pas.", "err"); }
+  b.disabled = false; b.textContent = "Tester l'analyse sur le passé";
+};
 $("#swMg").onchange = e => { hap(); cfg({ martingale: e.target.checked }); };
 $("#swCont").onchange = e => { hap(); cfg({ continuous: e.target.checked }); };
 $$("[data-set]").forEach(b => b.onclick = () => {

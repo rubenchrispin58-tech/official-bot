@@ -32,6 +32,7 @@ from aiogram.types import (
 from cryptography.fernet import Fernet, InvalidToken
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
+import signals
 from po_client import POError, PocketOptionWS, validate_ssid
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
@@ -108,6 +109,7 @@ def _env_float(name: str, default: float) -> float:
 # Sécurités auto-trading
 AUTO_MAX_STAKE = _env_float("AUTO_MAX_STAKE", 100.0)          # plafond de mise (martingale incluse)
 ALLOW_REAL_ACCOUNT = os.getenv("ALLOW_REAL_ACCOUNT", "").strip() == "1"  # compte réel interdit par défaut
+PAYOUT = _env_float("PAYOUT", 92.0) / 100                     # gain payé par trade gagnant, pour les tests
 RESULT_GRACE_S = 40                                            # attente du résultat après l'expiration
 
 
@@ -134,6 +136,8 @@ def default_autotrade() -> dict:
         "loss_limit": 10.0,       # arrêt quand la perte depuis le lancement atteint ce montant ($)
         "run_pnl": 0.0,           # résultat depuis le dernier lancement
         "sessions": 0,
+        "engine": "random",       # "random" : tirage au hasard ; "real" : analyse des vraies bougies
+        "stats": {"random": [0, 0, 0.0], "real": [0, 0, 0.0]},   # gagnés, perdus, résultat en $
         "total_pnl": 0.0,
         "total_trades": 0,
         "session": default_session(),
@@ -492,6 +496,7 @@ class SignalCard:
     prob_pct: float
     trend_label: str
     uncertainty: str
+    engine: str = ""      # moteur à l'origine du trade, pour les statistiques
 
 
 class MarketAnalyzer:
@@ -588,6 +593,22 @@ def money(x: float, signed: bool = False) -> str:
     return f"{sign}{txt}$"
 
 
+MARKET = {   # état du marché -> texte français, anglais
+    "hausse": ("📈 tendance haussière", "📈 uptrend"),
+    "baisse": ("📉 tendance baissière", "📉 downtrend"),
+    "range": ("↔️ marché stable", "↔️ sideways market"),
+    "agite": ("⚡ trop agité", "⚡ too volatile"),
+    "plat": ("😴 trop calme", "😴 too quiet"),
+    "flou": ("🌫 pas clair", "🌫 unclear"),
+}
+VERDICT = {
+    "court": ("⚪ Trop peu de trades pour juger.", "⚪ Too few trades to judge."),
+    "gagnant": ("🟢 Gagnant sur cette période. À confirmer en démo.", "🟢 Winning over this period. Confirm it on demo."),
+    "perdant": ("🔴 Perdant : ne l'utilise pas avec de l'argent réel.", "🔴 Losing: do not use it with real money."),
+    "incertain": ("🟡 Rien de prouvé : ça peut être de la chance.", "🟡 Nothing proven: it may be luck."),
+}
+
+
 class AutoTrader:
     """Exécute sur Pocket Option les signaux BUY/SELL générés par l'admin (un seul trade à la fois)."""
 
@@ -604,6 +625,11 @@ class AutoTrader:
         self.current: str = ""                       # trade en cours, en une ligne
         self.last_line: str = ""                     # dernier résultat ou dernière alerte
         self._warned_key = False
+        self.market = ""                             # dernier état du marché vu par l'analyse
+        self.testing = False
+        self.visitors = 0                            # demandes de prix du mini-app en cours
+        self._bar = 0                                # dernière bougie analysée
+        self._cache: dict = {}                       # (paire, durée) -> (heure, lecture)
         po.add_listener(self._on_po_event)
 
     def _on_po_event(self, event: str, payload) -> None:
@@ -638,7 +664,7 @@ class AutoTrader:
 
     def next_choice(self, key: str) -> None:
         """Passe à la paire OTC ou à la durée suivante (boutons du menu)."""
-        options = OTC_PAIRS if key == "pair" else list(TIMEFRAMES)
+        options = [*OTC_PAIRS, "ALL"] if key == "pair" else list(TIMEFRAMES)
         cur = self.cfg[key]
         self.cfg[key] = options[(options.index(cur) + 1) % len(options)] if cur in options else options[0]
         store.save()
@@ -654,7 +680,81 @@ class AutoTrader:
         self.cfg["session"] = default_session()
         store.save()
 
+    def set_engine(self, name: str) -> None:
+        self.cfg["engine"] = "real" if name == "real" else "random"
+        self.market, self._bar = "", 0
+        store.save()
+
+    async def look(self, pair: str, tf: str) -> dict:
+        """Lit les vraies bougies et les analyse. Gardé 2 s en mémoire pour ne pas surcharger Pocket Option."""
+        hit = self._cache.get((pair, tf))
+        if hit and time.monotonic() - hit[0] < 2:
+            return hit[1]
+        data = signals.read(await self.po.candles(PO_ASSETS[pair], TIMEFRAMES[tf], 140))
+        if data is None:
+            raise POError("Pas assez de bougies pour analyser")
+        self._cache[(pair, tf)] = (time.monotonic(), data)
+        return data
+
+    async def past_test(self) -> dict:
+        """Rejoue l'analyse sur les vraies bougies passées, toutes paires choisies confondues."""
+        tf = self.cfg["tf"]
+        pairs = OTC_PAIRS if self.cfg["pair"] == "ALL" else [self.cfg["pair"]]
+        want = 1500 if len(pairs) > 1 else 4000
+        total = {"wins": 0, "losses": 0, "ties": 0, "bars": 0}
+        rows, missing = [], []
+        self.testing = True
+        try:
+            for pair in pairs:
+                try:
+                    bars = await self.po.candles(PO_ASSETS[pair], TIMEFRAMES[tf], want, max_pages=want // 100)
+                except POError:
+                    missing.append(pair)
+                    continue
+                if len(bars) <= signals.WARMUP + 1:
+                    missing.append(pair)
+                    continue
+                r = await asyncio.to_thread(signals.backtest, bars, PAYOUT)
+                rows.append({"pair": pair, "wins": r["wins"], "losses": r["losses"]})
+                for k in total:
+                    total[k] += r[k]
+        finally:
+            self.testing = False
+        if not rows:
+            raise POError("Aucun historique reçu")
+        n = total["wins"] + total["losses"]
+        return {
+            **total, "tf": tf, "rows": rows, "missing": missing, "trades": n,
+            "rate": total["wins"] / n if n else 0.0, "need": 1 / (1 + PAYOUT),
+            "net": round(total["wins"] * PAYOUT - total["losses"], 2),
+            "verdict": signals.verdict(total["wins"], total["losses"], PAYOUT),
+        }
+
+    def test_text(self, r: dict, lang: str) -> str:
+        en = lang == "en"
+        lines = [
+            tr(lang, f"🧪 Test sur le passé, {r['tf']}", f"🧪 Past test, {r['tf']}"), "",
+            tr(lang, f"{r['bars']} vraies bougies, {r['trades']} trades", f"{r['bars']} real candles, {r['trades']} trades"),
+            tr(lang, f"Gagnés : {r['rate'] * 100:.1f} % (il faut plus de {r['need'] * 100:.1f} %)",
+               f"Won: {r['rate'] * 100:.1f}% (more than {r['need'] * 100:.1f}% needed)"),
+            tr(lang, f"Résultat à 1$ par trade : {money(r['net'], True)}", f"Result at $1 per trade: {money(r['net'], True)}"),
+            "", VERDICT[r["verdict"]][en],
+        ]
+        if len(r["rows"]) > 1:
+            lines.append("")
+            lines += [f"{x['pair']} : {x['wins']} ✅ {x['losses']} ❌" for x in r["rows"]]
+        if r["missing"]:
+            lines.append(tr(lang, "Sans prix : ", "No price: ") + ", ".join(r["missing"]))
+        return "\n".join(lines)
+
+    def stats_line(self, name: str, lang: str) -> str:
+        w, l, pnl = self.cfg["stats"][name]
+        label = tr(lang, "🎲 Hasard", "🎲 Random") if name == "random" else tr(lang, "🧠 Analyse", "🧠 Analysis")
+        rate = f"{w / (w + l) * 100:.0f} %" if w + l else "--"
+        return f"{label} : {w} ✅ {l} ❌, {rate}, {money(pnl, True)}"
+
     def reset_stats(self) -> None:
+        self.cfg["stats"] = default_autotrade()["stats"]
         self.cfg.update(total_pnl=0.0, total_trades=0, sessions=0, run_pnl=0.0)
         self.history.clear()
         self.last_line = ""
@@ -723,6 +823,10 @@ class AutoTrader:
             state = f"🚀 {self.current}"
         elif c["enabled"]:
             state = tr(lang, "🟢 Auto-trading actif", "🟢 Auto-trading running")
+            if c["engine"] == "real":
+                state += "\n" + tr(lang, "J'attends un bon signal", "Waiting for a good signal")
+                if self.market:
+                    state += f" ({MARKET[self.market][lang == 'en']})"
         else:
             state = tr(lang, "⏹ Auto-trading arrêté", "⏹ Auto-trading stopped")
         lines = [
@@ -738,7 +842,7 @@ class AutoTrader:
             "",
             f"{tr(lang, 'Prochaine mise', 'Next stake')} : {money(self.current_stake())}. "
             + tr(lang, f"Arrêt à -{money(c['loss_limit'])} de perte.", f"Stops at -{money(c['loss_limit'])}."),
-            tr(lang, "🎲 Sens des trades aléatoire (test).", "🎲 Trade direction is random (test)."),
+            "", self.stats_line("random", lang), self.stats_line("real", lang),
         ]
         return "\n".join(lines)
 
@@ -748,7 +852,9 @@ class AutoTrader:
         step = lambda label, key, d: [b("➖", f"at:{key}:-{d}"), b(label, "at:noop"), b("➕", f"at:{key}:+{d}")]
         rows = [
             [b(tr(lang, "⏹ Arrêter", "⏹ Stop") if c["enabled"] else tr(lang, "▶️ Lancer l'auto-trading", "▶️ Start auto-trading"), "at:toggle")],
-            [b(f"💱 {c['pair']}", "at:pair"), b(f"⏱ {c['tf']}", "at:tf")],
+            [b(tr(lang, "Moteur : ", "Engine: ") + (tr(lang, "🧠 Analyse", "🧠 Analysis") if c["engine"] == "real" else tr(lang, "🎲 Hasard", "🎲 Random")), "at:engine"),
+             b(tr(lang, "🧪 Tester l'analyse", "🧪 Test analysis"), "at:test")],
+            [b(f"💱 {c['pair'] if c['pair'] != 'ALL' else tr(lang, 'Toutes', 'All pairs')}", "at:pair"), b(f"⏱ {c['tf']}", "at:tf")],
             step(f"{tr(lang, 'Mise', 'Stake')} {money(c['base_stake'])}", "stake", 1),
             step(f"{c['max_trades']} trades", "max", 1),
             step(f"{tr(lang, 'Perte max', 'Max loss')} {money(c['loss_limit'])}", "loss", 5),
@@ -778,7 +884,7 @@ class AutoTrader:
             "base_stake": float(c["base_stake"]),
             "martingale": bool(c["martingale"]),
             "mult": float(c["mult"]),
-            "pair": c["pair"], "tf": c["tf"],
+            "pair": c["pair"], "tf": c["tf"], "engine": c["engine"], "stats": c["stats"], "market": self.market,
             "continuous": bool(c["continuous"]), "loss_limit": float(c["loss_limit"]),
             "balance": self.balance, "total_pnl": round(float(c["total_pnl"]), 2),
             "total_trades": int(c["total_trades"]), "current": self.current,
@@ -810,13 +916,15 @@ class AutoTrader:
             if "loss_limit" in data:
                 self.set_loss_limit(float(data["loss_limit"]))
             if "pair" in data:
-                if data["pair"] not in OTC_PAIRS:
+                if data["pair"] not in (*OTC_PAIRS, "ALL"):
                     return "Paire inconnue"
                 self.cfg["pair"] = data["pair"]
             if "tf" in data:
                 if data["tf"] not in TIMEFRAMES:
                     return "Durée inconnue"
                 self.cfg["tf"] = data["tf"]
+            if "engine" in data:
+                self.set_engine(data["engine"])
             if "continuous" in data:
                 self.cfg["continuous"] = data["continuous"] is True
             store.save()
@@ -864,11 +972,14 @@ class AutoTrader:
                 await self.draw(chat_id, lang, fresh=True)
             return
         self._warned_key = False
-        if self._loop_opened is not None:
+        if self.testing:
+            return
+        if self._loop_opened is not None:      # l'essai précédent a-t-il ouvert un trade ?
             self._loop_failures = self._loop_failures + 1 if int(self.sess["opened"]) == self._loop_opened else 0
+            self._loop_opened = None
         if self._loop_failures >= 3:
             c["enabled"] = False
-            self._loop_failures, self._loop_opened = 0, None
+            self._loop_failures = 0
             store.save()
             await self._notify(
                 self.bot, chat_id,
@@ -876,13 +987,58 @@ class AutoTrader:
                    "🛑 3 orders refused in a row: auto-trading stopped. Change the pair or duration."),
             )
             return
-        self._loop_opened = int(self.sess["opened"])
         self.in_flight = True
-        self.spawn(self.bot, chat_id, lang, analyzer.analyze(c["pair"], c["tf"], lang), reserved=True)
+        card = None
+        try:
+            if c["engine"] == "real":
+                card = await self._real_card(chat_id, lang)
+            else:
+                pair = random.choice(OTC_PAIRS) if c["pair"] == "ALL" else c["pair"]
+                card = analyzer.analyze(pair, c["tf"], lang)
+                card.engine = "random"
+        finally:
+            if card is None:
+                self.in_flight = False
+        if card:
+            self._loop_opened = int(self.sess["opened"])
+            self.spawn(self.bot, chat_id, lang, card, reserved=True)
+
+    async def _real_card(self, chat_id: int, lang: str) -> SignalCard | None:
+        """Analyse chaque bougie une seule fois, juste après sa fermeture."""
+        tf, step = self.cfg["tf"], TIMEFRAMES[self.cfg["tf"]]
+        now = time.time()
+        bar = int(now // step) * step - step           # dernière bougie fermée
+        late = max(2.0, step * 0.12)                   # au-delà, le signal est périmé
+        if bar == self._bar or now - (bar + step) > late:
+            return None
+        self._bar = bar
+        pairs = random.sample(OTC_PAIRS, len(OTC_PAIRS)) if self.cfg["pair"] == "ALL" else [self.cfg["pair"]]
+        seen, problem = "", ""
+        for pair in pairs:
+            if time.time() - (bar + step) > late:
+                break
+            try:
+                data = await self.look(pair, tf)
+            except POError as exc:
+                problem = str(exc)
+                continue
+            seen = data["state"]
+            if data["side"] and data["t"] == bar and time.time() - (bar + step) <= late:
+                self.market = seen
+                return SignalCard(pair, tf, "BUY" if data["side"] == 1 else "SELL", 0.0, seen, "", "real")
+        line = f"⚠️ {problem}" if problem and not seen else self.last_line
+        if (seen and seen != self.market) or line != self.last_line:
+            self.market, self.last_line = seen or self.market, line
+            await self.draw(chat_id, lang)
+        return None
 
     async def run_loop(self) -> None:
         while True:
-            await asyncio.sleep(5)
+            nap = 5.0
+            if self.cfg["enabled"] and self.cfg["engine"] == "real":
+                step = TIMEFRAMES[self.cfg["tf"]]
+                nap = min(5.0, step - time.time() % step + 0.4)     # se réveille à la fermeture de la bougie
+            await asyncio.sleep(nap)
             try:
                 await self.loop_step()
             except Exception:
@@ -1002,6 +1158,10 @@ class AutoTrader:
         c["run_pnl"] = round(float(c["run_pnl"]) + net, 2)
         c["total_pnl"] = round(float(c["total_pnl"]) + net, 2)
         c["total_trades"] = int(c["total_trades"]) + 1
+        if card.engine and mark in "WL":
+            row = c["stats"][card.engine]
+            row[mark == "L"] += 1
+            row[2] = round(row[2] + net, 2)
         store.save()
         self.history.appendleft({
             "ts": int(time.time()), "n": n, "pair": card.pair, "tf": card.tf, "dir": card.action,
@@ -1075,6 +1235,40 @@ def verify_init_data(init_data: str, bot_token: str, max_age_s: int = 86400) -> 
     except ValueError:
         return None
     return user if isinstance(user, dict) and user.get("id") else None
+
+
+async def api_market(request: web.Request):
+    """Vraies bougies et analyse, pour tous ceux qui ouvrent le mini-app depuis Telegram."""
+    if verify_init_data(request.headers.get("X-Telegram-Init-Data", ""), BOT_TOKEN) is None:
+        return web.json_response({"ok": False, "reason": "auth"}, status=401)
+    pair, tf = request.query.get("pair", ""), request.query.get("tf", "")
+    if pair not in OTC_PAIRS or tf not in TIMEFRAMES:
+        return web.json_response({"ok": False, "reason": "bad_request"}, status=400)
+    at: AutoTrader = request.app["autotrader"]
+    if at.visitors >= 3 or at.testing:        # la connexion sert d'abord à l'auto-trading
+        return web.json_response({"ok": False, "reason": "busy"}, status=503)
+    at.visitors += 1
+    try:
+        data = await at.look(pair, tf)
+    except POError as exc:
+        return web.json_response({"ok": False, "reason": str(exc)}, status=503)
+    finally:
+        at.visitors -= 1
+    return web.json_response({"ok": True, **data, "label": MARKET[data["state"]][0]})
+
+
+async def api_auto_test(request: web.Request):
+    user, err = _auth(request)
+    if err:
+        return err
+    at: AutoTrader = request.app["autotrader"]
+    if at.testing:
+        return web.json_response({"ok": False, "error": "Un test est déjà en cours."}, status=409)
+    try:
+        r = await at.past_test()
+    except POError as exc:
+        return web.json_response({"ok": False, "error": str(exc)}, status=503)
+    return web.json_response({"ok": True, **r, "text": VERDICT[r["verdict"]][0]})
 
 
 def _auth(request: web.Request):
@@ -1262,12 +1456,12 @@ def start_welcome_text(lang: str) -> str:
     if lang == "en":
         return (
             "✨ B2K Signal Engine\n\n"
-            "• TEST signals: directions are random, for trying the bot only\n\n"
+            "• TEST signals, for practising on a demo account\n\n"
             "⚠️ Every signal carries risk and is not 100% guaranteed."
         )
     return (
         "✨ B2K Signal Engine\n\n"
-        "• Signaux de TEST : le sens est aléatoire, juste pour essayer le bot\n\n"
+        "• Signaux de TEST, pour s'entraîner en démo\n\n"
         "⚠️ Tout signal comporte des risques et n'est pas garanti a 100%."
     )
 
@@ -1485,11 +1679,11 @@ async def run_bot(autotrader: AutoTrader):
         elif dest == "faq":
             await cleaner.show(bot, cid, tr(
                 lang,
-                "❓ FAQ\n\n• Les signaux sont des TESTS : prix simulés et sens aléatoire, aucune vraie analyse du marché.\n"
-                "• Ne mise pas d'argent réel dessus : sur la durée, un tirage au hasard fait perdre.\n"
+                "❓ FAQ\n\n• 🧠 Signal analysé : calculé sur les vrais prix, avec la tendance, le RSI, le MACD et la volatilité. Méthode en test.\n• 🎲 Signal au hasard : utilisé quand les vrais prix sont indisponibles.\n"
+                "• Ne mise pas d'argent réel dessus : rien ne prouve encore que la méthode gagne.\n"
                 "• Entraîne-toi sur un compte démo.",
-                "❓ FAQ\n\n• Signals are TESTS: simulated prices and random direction, no real market analysis.\n"
-                "• Do not stake real money on them: random picks lose over time.\n"
+                "❓ FAQ\n\n• 🧠 Analysed signal: computed on real prices from trend, RSI, MACD and volatility. Under test.\n• 🎲 Random signal: used when real prices are unavailable.\n"
+                "• Do not stake real money on them: nothing proves yet that the method wins.\n"
                 "• Practise on a demo account."), back_home_kb(lang))
         else:
             await show_home(cid, uid)
@@ -1517,16 +1711,34 @@ async def run_bot(autotrader: AutoTrader):
         _, pair, tf = callback.data.split(":", 2)
         if pair not in ALL_PAIRS or tf not in TIMEFRAMES:
             return
-        await cleaner.show(bot, cid, tr(lang, f"🎲 Tirage {pair} {tf}...", f"🎲 Drawing {pair} {tf}..."), slot="signal")
-        await asyncio.sleep(0.9)
-        card = analyzer.analyze(pair, tf, lang)
-        buy = card.action == "BUY"
-        text = (
-            f"{'🟢 BUY' if buy else '🔴 SELL'}\n\n{pair}\n⏱ {tf}\n\n"
-            + tr(lang, "🎲 Signal de TEST : sens aléatoire, prix simulés. Ne mise pas d'argent réel dessus.",
-                 "🎲 TEST signal: random direction, simulated prices. Do not stake real money on it.")
-        )
-        await cleaner.show(bot, cid, text, result_kb(pair, tf, lang), slot="buy" if buy else "sell")
+        real = None
+        if autotrader.po.authenticated:
+            await cleaner.show(bot, cid, tr(lang, f"🧠 Analyse de {pair} {tf}...", f"🧠 Analysing {pair} {tf}..."), slot="signal")
+            try:
+                real = await autotrader.look(pair, tf)
+            except POError as exc:
+                log.info("Vrais prix indisponibles pour %s : %s", pair, exc)
+        if real:
+            side = real["side"]
+            head = "🟢 BUY" if side == 1 else "🔴 SELL" if side == -1 else tr(lang, "⏸ PAS DE SIGNAL", "⏸ NO SIGNAL")
+            text = (
+                f"{head}\n\n{pair}\n⏱ {tf}\n{MARKET[real['state']][lang == 'en']}\n"
+                f"{tr(lang, 'Prix', 'Price')} {real['price']:g} | RSI {real['rsi']:.0f}\n\n"
+                + tr(lang, "🧠 Calculé sur les vrais prix Pocket Option. Méthode en test : entraîne-toi en démo.",
+                     "🧠 Computed on real Pocket Option prices. Method under test: practise on demo.")
+            )
+            slot = {1: "buy", -1: "sell"}.get(side, "signal")
+        else:
+            await cleaner.show(bot, cid, tr(lang, f"🎲 Tirage {pair} {tf}...", f"🎲 Drawing {pair} {tf}..."), slot="signal")
+            await asyncio.sleep(0.9)
+            buy = analyzer.analyze(pair, tf, lang).action == "BUY"
+            text = (
+                f"{'🟢 BUY' if buy else '🔴 SELL'}\n\n{pair}\n⏱ {tf}\n\n"
+                + tr(lang, "🎲 Signal de TEST : sens aléatoire, prix simulés. Ne mise pas d'argent réel dessus.",
+                     "🎲 TEST signal: random direction, simulated prices. Do not stake real money on it.")
+            )
+            slot = "buy" if buy else "sell"
+        await cleaner.show(bot, cid, text, result_kb(pair, tf, lang), slot=slot)
 
     @dp.callback_query(F.data.startswith("at:"))
     async def cb_auto(callback: CallbackQuery):
@@ -1553,6 +1765,26 @@ async def run_bot(autotrader: AutoTrader):
                 autotrader.set_mult(float(c["mult"]) + float(arg))
             elif action in ("pair", "tf"):
                 autotrader.next_choice(action)
+            elif action == "engine":
+                autotrader.set_engine("random" if c["engine"] == "real" else "real")
+            elif action == "test":
+                if autotrader.testing or not autotrader.po.authenticated:
+                    await callback.answer(tr(lang, "Un test est déjà en cours ou le compte n'est pas connecté.", "A test is running or the account is not connected."), show_alert=True)
+                    return
+                await callback.answer()
+                await adopt(callback)
+                cid = callback.message.chat.id
+                await cleaner.show(bot, cid, tr(lang, "🧪 Test sur les vraies bougies passées. Environ une minute...", "🧪 Testing on past real candles. About a minute..."), slot="auto", view="test")
+                try:
+                    result = autotrader.test_text(await autotrader.past_test(), lang)
+                except POError as exc:
+                    result = f"⚠️ {exc}"
+                back = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⬅️ Auto-Trading", callback_data="at:menu")]])
+                if cleaner.view.get(cid) == "test":       # sinon l'admin est déjà passé à autre chose
+                    await cleaner.show(bot, cid, result, back, slot="auto", view="test")
+                else:
+                    autotrader.last_line = result.splitlines()[3]
+                return
             elif action == "mg":
                 autotrader.set_martingale(not c["martingale"])
             elif action == "cont":
@@ -1613,6 +1845,8 @@ async def main():
     app.router.add_post("/api/auto/reset", api_auto_reset)
     app.router.add_post("/api/auto/ssid", api_auto_ssid)
     app.router.add_post("/api/auto/trade", api_auto_trade)
+    app.router.add_post("/api/auto/test", api_auto_test)
+    app.router.add_get("/api/market", api_market)
     runner = web.AppRunner(app)
     await runner.setup()
     await web.TCPSite(runner, "0.0.0.0", PORT).start()

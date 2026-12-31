@@ -39,6 +39,7 @@ USER_AGENT = (
 )
 
 PING_INTERVAL_S = 20          # 42["ps"]
+HISTORY_TIMEOUT_S = 10        # délai max pour une page de bougies
 AUTH_TIMEOUT_S = 20           # délai max pour que l'authentification soit confirmée
 OPEN_ORDER_TIMEOUT_S = 12     # délai max pour la réponse à openOrder
 BACKOFF_MIN_S = 3             # reconnexion : 3, 6, 12, 24, 48, 60, 60...
@@ -94,6 +95,31 @@ def _num(x: Any) -> float | None:
         return float(x)
     except (TypeError, ValueError):
         return None
+
+
+def rows_to_candles(rows: list, period: int) -> list:
+    """Accepte des bougies {time, open, high, low, close} ou des prix {time, price} / [time, price]."""
+    out: dict[int, list] = {}
+    for r in rows:
+        if isinstance(r, dict):
+            t, ohlc = _num(r.get("time")), [_num(r.get(k)) for k in ("open", "high", "low", "close")]
+            if None in ohlc:
+                ohlc = [_num(r.get("price"))] * 4
+        elif isinstance(r, (list, tuple)) and len(r) >= 2:
+            t, ohlc = _num(r[0]), [_num(r[1])] * 4
+        else:
+            continue
+        if t is None or None in ohlc:
+            continue
+        if t > 1e11:            # millisecondes
+            t /= 1000
+        key = int(t // period * period)
+        cur = out.get(key)
+        if cur is None:
+            out[key] = ohlc
+        else:
+            cur[1], cur[2], cur[3] = max(cur[1], ohlc[1]), min(cur[2], ohlc[2]), ohlc[3]
+    return [(t, *v) for t, v in sorted(out.items())]
 
 
 def parse_deal(d: dict) -> OrderResult | None:
@@ -190,6 +216,11 @@ class PocketOptionWS:
         self._pending_open: dict[int, asyncio.Future] = {}
         self._result_waiters: dict[str, asyncio.Future] = {}
         self._early_results: dict[str, OrderResult] = {}
+        self._hist_lock = asyncio.Lock()
+        self._hist_waiters: dict[int, asyncio.Future] = {}
+        self._hist_index = int(time.time()) * 100      # numéro de demande, unique
+        self._hist_next = 0.0
+        self._chart_ws = None                          # connexion sur laquelle un symbole a été choisi
         self._listeners: list[Callable[[str, Any], None]] = []
         self._seen_events: deque[str] = deque(maxlen=12)
 
@@ -314,6 +345,59 @@ class PocketOptionWS:
         finally:
             self._result_waiters.pop(order_id, None)
 
+    # ------------------------------------------------------------------ vraies bougies
+    async def candles(self, asset: str, period: int, count: int, max_pages: int = 8) -> list:
+        """Bougies FERMÉES (t, open, high, low, close), de la plus ancienne à la plus récente.
+
+        Pocket Option répond à loadHistoryPeriod avec les bougies d'une fenêtre de temps ;
+        on remonte page par page. Les demandes sont espacées, sinon le serveur n'y répond plus.
+        """
+        async with self._hist_lock:
+            if not self.authenticated:
+                raise POError("Pocket Option non connecté")
+            if self._chart_ws is not self._ws:        # sans symbole choisi, aucune réponse
+                await self._send("42" + json.dumps(["changeSymbol", {"asset": asset, "period": period}], separators=(",", ":")))
+                self._chart_ws = self._ws
+                await asyncio.sleep(0.6)
+            now = time.time()
+            end, found = int(now), {}
+            for _ in range(max_pages):
+                rows = await self._history_page(asset, period, end)
+                before = len(found)
+                for row in rows:
+                    found[row[0]] = row
+                if len(found) == before or len(found) >= count + 1:
+                    break
+                end = min(found)
+        closed = [found[t] for t in sorted(found) if t + period <= now]
+        if not closed:
+            raise POError("Aucun prix reçu pour cette paire (marché fermé ?)")
+        return closed[-count:]
+
+    async def _history_page(self, asset: str, period: int, end: int) -> list:
+        await asyncio.sleep(max(0.0, self._hist_next - time.monotonic()))
+        self._hist_index += 1
+        index = self._hist_index
+        fut: asyncio.Future = asyncio.get_running_loop().create_future()
+        self._hist_waiters[index] = fut
+        body = {"asset": asset, "index": index, "time": end, "offset": period * 150, "period": period}
+        try:
+            await self._send("42" + json.dumps(["loadHistoryPeriod", body], separators=(",", ":")))
+            data = await asyncio.wait_for(fut, HISTORY_TIMEOUT_S)
+        except asyncio.TimeoutError:
+            raise POError("Pocket Option n'a pas envoyé les prix") from None
+        finally:
+            self._hist_waiters.pop(index, None)
+            self._hist_next = time.monotonic() + 0.25
+        return rows_to_candles(data, period)
+
+    def _on_history(self, payload: Any) -> None:
+        if not isinstance(payload, dict):
+            return
+        fut = self._hist_waiters.get(payload.get("index"))
+        if fut is not None and not fut.done():
+            fut.set_result(payload.get("data") or [])
+
     # ------------------------------------------------------------------ réception
     async def _handle_frame(self, ws, msg: str | bytes) -> None:
         if isinstance(msg, (bytes, bytearray)):
@@ -405,7 +489,9 @@ class PocketOptionWS:
         elif event in AUTH_OK_EVENTS and not self._authenticated.is_set():
             self._on_authenticated(event)
 
-        if event == "successopenOrder":
+        if event in ("loadHistoryPeriod", "loadHistoryPeriodFast"):
+            self._on_history(payload)
+        elif event == "successopenOrder":
             self._on_open_ok(payload)
         elif event == "failopenOrder":
             self._on_open_fail(payload)
@@ -487,7 +573,7 @@ class PocketOptionWS:
                     self._early_results.pop(next(iter(self._early_results)))
 
     def _fail_pending(self, reason: str) -> None:
-        for fut in list(self._pending_open.values()):
+        for fut in [*self._pending_open.values(), *self._hist_waiters.values()]:
             if not fut.done():
                 fut.set_exception(POError(reason))
 
