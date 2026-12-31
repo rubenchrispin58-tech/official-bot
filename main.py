@@ -34,6 +34,8 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s
 log = logging.getLogger("b2k_stable_bot")
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
+if "REMPLACE" in BOT_TOKEN.upper():   # valeur provisoire : le serveur web tourne, le bot attend le vrai token
+    BOT_TOKEN = ""
 PORT = int(os.getenv("PORT", "10000"))
 WEBAPP_URL = os.getenv("WEBAPP_URL", "").strip()
 
@@ -99,6 +101,7 @@ def _env_float(name: str, default: float) -> float:
 # Sécurités auto-trading
 AUTO_MAX_STAKE = _env_float("AUTO_MAX_STAKE", 100.0)          # plafond de mise (martingale incluse)
 ALLOW_REAL_ACCOUNT = os.getenv("ALLOW_REAL_ACCOUNT", "").strip() == "1"  # compte réel interdit par défaut
+AUTO_MAX_LOSS = _env_float("AUTO_MAX_LOSS", 10.0)              # perte maximale par session, en $
 RESULT_GRACE_S = 40                                            # attente du résultat après l'expiration
 
 
@@ -117,6 +120,9 @@ def default_autotrade() -> dict:
         "base_stake": 1.0,
         "martingale": False,
         "mult": 2.0,
+        "pair": "EUR/USD OTC",   # paire et durée jouées par la boucle automatique
+        "tf": "M1",
+        "chat_id": None,          # où envoyer les notifications de la boucle
         "session": default_session(),
     }
 
@@ -537,6 +543,8 @@ class AutoTrader:
         self.bot: Bot | None = None                  # renseigné par run_bot()
         self.history: deque = deque(maxlen=30)       # derniers trades (mémoire)
         self.last_latency_ms: int | None = None
+        self._loop_failures = 0
+        self._loop_opened: int | None = None         # trades ouverts avant la dernière tentative
 
     # ---------- état ----------
     @property
@@ -552,6 +560,16 @@ class AutoTrader:
 
     def session_finished(self) -> bool:
         return int(self.sess["opened"]) >= self.max_trades()
+
+    def loss_limit_hit(self) -> bool:
+        return float(self.sess["pnl"]) <= -AUTO_MAX_LOSS
+
+    def next_choice(self, key: str) -> None:
+        """Passe à la paire OTC ou à la durée suivante (boutons du menu)."""
+        options = OTC_PAIRS if key == "pair" else list(TIMEFRAMES)
+        cur = self.cfg[key]
+        self.cfg[key] = options[(options.index(cur) + 1) % len(options)] if cur in options else options[0]
+        store.save()
 
     def current_stake(self) -> float:
         c = self.cfg
@@ -575,8 +593,9 @@ class AutoTrader:
                     "Compte RÉEL détecté : auto-trading bloqué (ALLOW_REAL_ACCOUNT=1 pour l'autoriser).",
                     "REAL account detected: auto-trading blocked (set ALLOW_REAL_ACCOUNT=1 to allow it).",
                 )
-            if self.session_finished():
+            if self.session_finished() or self.loss_limit_hit():
                 self.new_session()
+            self._loop_failures, self._loop_opened = 0, None
         self.cfg["enabled"] = on
         store.save()
         return None
@@ -627,6 +646,7 @@ class AutoTrader:
             f"• Session : {s['opened']}/{c['max_trades']} trades ({counts}) | P&L {money(s['pnl'], True)}",
             f"• {tr(lang, 'Mise de base', 'Base stake')} : {money(c['base_stake'])}",
             f"• Martingale : {mg}",
+            f"• {tr(lang, 'Boucle auto', 'Auto loop')} : {c['pair']} {c['tf']} | {tr(lang, 'arrêt à', 'stops at')} -{money(AUTO_MAX_LOSS)}",
             f"• {tr(lang, 'Prochaine mise', 'Next stake')} : {money(self.current_stake())}",
             "",
             tr(
@@ -642,7 +662,7 @@ class AutoTrader:
         ]
         if s.get("lat_n"):
             avg = float(s["lat_sum"]) / int(s["lat_n"])
-            lines.insert(8, f"• {tr(lang, 'Latence moy. ordre', 'Avg order latency')} : {avg:.0f} ms ({s['lat_n']})")
+            lines.insert(9, f"• {tr(lang, 'Latence moy. ordre', 'Avg order latency')} : {avg:.0f} ms ({s['lat_n']})")
         if self.po.status in ("no_ssid", "auth_refused"):
             lines += [
                 "",
@@ -673,6 +693,10 @@ class AutoTrader:
                 InlineKeyboardButton(text="➖", callback_data="at:stake:-1"),
                 InlineKeyboardButton(text=f"{tr(lang, 'Mise', 'Stake')} {money(c['base_stake'])}", callback_data="at:noop"),
                 InlineKeyboardButton(text="➕", callback_data="at:stake:+1"),
+            ],
+            [
+                InlineKeyboardButton(text=f"💱 {c['pair']}", callback_data="at:pair"),
+                InlineKeyboardButton(text=f"⏱️ {c['tf']}", callback_data="at:tf"),
             ],
             [InlineKeyboardButton(text=f"♟️ Martingale : {'ON' if c['martingale'] else 'OFF'}", callback_data="at:mg")],
         ]
@@ -754,6 +778,51 @@ class AutoTrader:
         self.in_flight = True   # créneau réservé tout de suite : un 2e envoi sera refusé (in_flight)
         self.spawn(self.bot, chat_id, lang, SignalCard(pair, tf, direction, 0.0, "", ""), reserved=True)
         return True, "ok"
+
+    # ---------- boucle automatique ----------
+    async def loop_step(self) -> None:
+        """Lance un signal et son trade si rien n'est en cours. Un seul trade à la fois."""
+        c = self.cfg
+        chat_id = c.get("chat_id")
+        if not c["enabled"] or self.in_flight or self.bot is None or not chat_id:
+            return
+        lang = access.get_lang(chat_id)
+        if self.session_finished():
+            await self._finish_session(self.bot, chat_id, lang)
+            return
+        if self.loss_limit_hit():
+            await self._notify(
+                self.bot, chat_id,
+                tr(lang, f"🛑 Perte maximale de la session atteinte ({money(AUTO_MAX_LOSS)}).",
+                   f"🛑 Session loss limit reached ({money(AUTO_MAX_LOSS)})."),
+            )
+            await self._finish_session(self.bot, chat_id, lang)
+            return
+        if not self.po.authenticated:
+            return
+        if self._loop_opened is not None:
+            self._loop_failures = self._loop_failures + 1 if int(self.sess["opened"]) == self._loop_opened else 0
+        if self._loop_failures >= 3:
+            c["enabled"] = False
+            self._loop_failures, self._loop_opened = 0, None
+            store.save()
+            await self._notify(
+                self.bot, chat_id,
+                tr(lang, "🛑 3 ordres refusés de suite : auto-trading arrêté. Change de paire ou de durée.",
+                   "🛑 3 orders refused in a row: auto-trading stopped. Change the pair or duration."),
+            )
+            return
+        self._loop_opened = int(self.sess["opened"])
+        self.in_flight = True
+        self.spawn(self.bot, chat_id, lang, analyzer.analyze(c["pair"], c["tf"], lang), reserved=True)
+
+    async def run_loop(self) -> None:
+        while True:
+            await asyncio.sleep(5)
+            try:
+                await self.loop_step()
+            except Exception:
+                log.exception("Erreur dans la boucle automatique")
 
     # ---------- exécution ----------
     def wants_signal(self, uname: str | None) -> bool:
@@ -1003,6 +1072,7 @@ async def api_auto_toggle(request: web.Request):
     if data is None or not isinstance(data.get("on"), bool):
         return web.json_response({"ok": False, "error": "Champ 'on' (true/false) requis"}, status=400)
     at: AutoTrader = request.app["autotrader"]
+    at.cfg["chat_id"] = int(user["id"])
     problem = at.set_enabled(data["on"], access.get_lang(user["id"]))
     if problem:
         return web.json_response({"ok": False, "error": problem}, status=409)
@@ -1216,6 +1286,16 @@ async def run_bot(autotrader: AutoTrader):
     bot = Bot(token=BOT_TOKEN)
     autotrader.bot = bot
     dp = Dispatcher()
+
+    # Bot privé : les signaux étant aléatoires, seul l'admin peut l'utiliser.
+    async def admin_only(handler, event, data):
+        user = event.from_user
+        if access.is_admin(user.username if user else None):
+            return await handler(event, data)
+        await event.answer("🔒 Bot privé.")
+
+    dp.message.outer_middleware(admin_only)
+    dp.callback_query.outer_middleware(admin_only)
 
     @dp.message(CommandStart())
     async def on_start(message: Message):
@@ -1590,6 +1670,7 @@ async def run_bot(autotrader: AutoTrader):
         note = ""
         try:
             if action == "toggle":
+                autotrader.cfg["chat_id"] = cid
                 note = autotrader.set_enabled(not autotrader.cfg["enabled"], lang) or ""
             elif action == "max":
                 autotrader.set_max_trades(autotrader.max_trades() + int(arg))
@@ -1597,6 +1678,8 @@ async def run_bot(autotrader: AutoTrader):
                 autotrader.set_base_stake(float(autotrader.cfg["base_stake"]) + float(arg))
             elif action == "mult":
                 autotrader.set_mult(float(autotrader.cfg["mult"]) + float(arg))
+            elif action in ("pair", "tf"):
+                autotrader.next_choice(action)
             elif action == "mg":
                 autotrader.set_martingale(not autotrader.cfg["martingale"])
             elif action == "reset":
@@ -1647,6 +1730,7 @@ async def main():
         asyncio.create_task(analyzer.run(), name="analyzer"),
         asyncio.create_task(run_bot(autotrader), name="telegram"),
         asyncio.create_task(po.run_forever(), name="pocketoption"),
+        asyncio.create_task(autotrader.run_loop(), name="autoloop"),
     ]
     try:
         done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
