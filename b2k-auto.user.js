@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         B2K Auto Pocket Option (démo)
 // @description  Auto-trading sur le compte DÉMO Pocket Option. Signaux aléatoires.
-// @version      1.0.0
+// @version      1.1.0
 // @match        https://pocketoption.com/*
 // @match        https://*.pocketoption.com/*
 // @match        https://po.trade/*
@@ -163,8 +163,11 @@
     ui.box = el("div", "position:fixed;left:8px;top:90px;width:232px;z-index:2147483647;background:#14181f;color:#e9edf3;border:1px solid #38414f;border-radius:12px;padding:12px;font:14px system-ui;box-sizing:border-box;", null, document.body);
     ui.box.id = "b2k-auto";
     ui.title = el("div", "font-weight:700;cursor:pointer;padding:2px 0;", "", ui.box);
-    ui.body = el("div", "margin-top:8px;", null, ui.box);
-    ui.title.onclick = () => { ui.body.hidden = !ui.body.hidden; ui.body.style.display = ui.body.hidden ? "none" : "block"; };
+    ui.copy = el("button", btn + "background:#1d8a53;", "📋 Copier la clé pour Telegram", ui.box);
+    ui.msg = el("div", "margin-top:8px;line-height:1.4;", "", ui.box);
+    ui.more = el("button", btn + "background:transparent;color:#9fb0c6;padding:6px;font-weight:400;", "Trader ici, dans Safari ▾", ui.box);
+    ui.body = el("div", "margin-top:4px;display:none;", null, ui.box);
+    ui.more.onclick = () => { ui.body.style.display = ui.body.style.display === "none" ? "block" : "none"; };
 
     const row = (label, node) => {
       const r = el("label", "display:flex;justify-content:space-between;align-items:center;margin:6px 0;", label, ui.body);
@@ -199,10 +202,9 @@
       if (!ready()) { st.note = current ? "Passe sur le compte DÉMO." : "Pas encore connecté. Recharge la page."; render(); return; }
       run();
     };
-    ui.copy = el("button", btn + "background:#2b3442;", "📋 Copier la clé démo", ui.body);
     ui.copy.onclick = async () => {
       if (!current || !current.demo) { st.note = "Ouvre d'abord le compte DÉMO."; return render(); }
-      try { await navigator.clipboard.writeText(current.auth); st.note = "Clé copiée. Ne l'envoie qu'à TON bot."; }
+      try { await navigator.clipboard.writeText(current.auth); st.note = "✅ Clé copiée. Colle-la dans ton bot Telegram, et nulle part ailleurs."; }
       catch (_) { st.note = "Copie refusée par Safari."; }
       render();
     };
@@ -211,8 +213,9 @@
   function render() {
     if (!ui.box) return;
     const ok = ready();
-    ui.title.textContent = `🤖 B2K Auto · ${ok ? "🟢 DÉMO" : current ? "🔴 RÉEL (bloqué)" : "⚪ non connecté"}`;
-    ui.info.textContent = `${st.opened}/${cfg.max} trades · ${st.wins} ✅ ${st.losses} ❌\nBilan : ${st.pnl >= 0 ? "+" : ""}${st.pnl.toFixed(2)} $\n${st.note}\nSignaux aléatoires`;
+    ui.title.textContent = `🤖 B2K · ${ok ? "🟢 Connecté (démo)" : current && current.demo === false ? "🔴 Compte réel" : "⚪ Non connecté"}`;
+    ui.msg.textContent = st.note;
+    ui.info.textContent = `${st.opened}/${cfg.max} trades · ${st.wins} ✅ ${st.losses} ❌\nBilan : ${st.pnl >= 0 ? "+" : ""}${st.pnl.toFixed(2)} $\nSignaux aléatoires`;
     ui.go.textContent = st.running ? "⏹ Arrêter" : "▶️ Lancer";
     ui.go.style.background = st.running ? "#b3363e" : "#1d8a53";
     for (const i of ui.inputs) i.disabled = st.running;

@@ -668,7 +668,7 @@ class AutoTrader:
                 "",
                 tr(
                     lang,
-                    "🔑 Connecte ton compte démo : envoie /ssid puis le message d'auth Pocket Option (il sera supprimé).",
+                    "🔑 Pas encore connecté : colle ici la clé copiée depuis Safari (elle sera effacée).",
                     "🔑 Connect your demo account: send /ssid then the Pocket Option auth message (it will be deleted).",
                 ),
             ]
@@ -1403,42 +1403,55 @@ async def run_bot(autotrader: AutoTrader):
         autotrader.set_mult(val)
         await send_auto_menu(message.chat.id, access.get_lang(uid))
 
-    @dp.message(Command("ssid"))
-    async def on_ssid(message: Message):
-        uid = message.from_user.id if message.from_user else 0
-        uname = message.from_user.username if message.from_user else None
-        if not access.is_admin(uname):
-            return
-        lang = access.get_lang(uid)
+    async def connect_po(message: Message, raw: str) -> None:
+        """Reçoit la clé copiée depuis Safari, se connecte et dit clairement si ça marche."""
+        cid = message.chat.id
+        lang = access.get_lang(message.from_user.id)
         try:
             await message.delete()   # le message contient ton identifiant de session : on l'efface
         except Exception:
             pass
-        parts = (message.text or "").split(None, 1)
-        if len(parts) < 2:
-            await cleaner.send_clean(bot, message.chat.id, tr(lang, "Usage : /ssid <message d'auth complet>", "Usage: /ssid <full auth message>"))
-            return
-        raw = parts[1].strip()
+        raw = raw.strip()
         err = validate_ssid(raw)
         if err:
-            await cleaner.send_clean(bot, message.chat.id, f"❌ {err}")
+            await cleaner.send_clean(bot, cid, f"❌ {err}")
             return
         if not PocketOptionWS(ssid=raw).is_demo and not ALLOW_REAL_ACCOUNT:
             await cleaner.send_clean(
-                bot, message.chat.id,
-                tr(lang, "❌ Compte RÉEL refusé (ALLOW_REAL_ACCOUNT=1 pour l'autoriser). Utilise le compte démo.",
-                   "❌ REAL account refused (set ALLOW_REAL_ACCOUNT=1 to allow it). Use the demo account."),
+                bot, cid,
+                tr(lang, "❌ Compte RÉEL refusé. Passe sur le compte démo et copie la clé à nouveau.",
+                   "❌ REAL account refused. Switch to the demo account and copy the key again."),
             )
             return
+        await cleaner.send_clean(bot, cid, tr(lang, "⏳ Connexion à Pocket Option...", "⏳ Connecting to Pocket Option..."))
         autotrader.po.set_ssid(raw)
-        await cleaner.send_clean(
-            bot, message.chat.id,
-            tr(lang,
-               "✅ SSID reçu (message supprimé). Connexion à Pocket Option en cours : ouvre /auto pour voir le statut.\n"
-               "Il reste en mémoire seulement : après un redémarrage du bot, c'est la variable PO_SSID de Render qui est utilisée.",
-               "✅ SSID received (message deleted). Connecting to Pocket Option: open /auto to see the status.\n"
-               "It is kept in memory only: after a bot restart, the PO_SSID variable from Render is used."),
-        )
+        try:
+            await autotrader.po.wait_ready(25)
+        except POError:
+            reason = (
+                tr(lang, "clé refusée ou expirée. Recharge la page Pocket Option et copie-la à nouveau.",
+                   "key refused or expired. Reload the Pocket Option page and copy it again.")
+                if autotrader.po.status == "auth_refused"
+                else tr(lang, "Pocket Option ne répond pas au serveur.", "Pocket Option is not answering the server.")
+            )
+            await cleaner.send_clean(bot, cid, f"❌ {tr(lang, 'Bot non connecté', 'Bot not connected')} : {reason}")
+            return
+        await bot.send_message(cid, tr(lang, "✅ BOT CONNECTÉ à ton compte démo Pocket Option.",
+                                       "✅ BOT CONNECTED to your Pocket Option demo account."))
+        await send_auto_menu(cid, lang)
+
+    @dp.message(Command("ssid"))
+    async def on_ssid(message: Message):
+        parts = (message.text or "").split(None, 1)
+        if len(parts) < 2:
+            await cleaner.send_clean(bot, message.chat.id, "Colle ici la clé copiée depuis Safari.")
+            return
+        await connect_po(message, parts[1])
+
+    # La clé collée seule, sans /ssid devant.
+    @dp.message(F.text.startswith('42["auth"'))
+    async def on_key(message: Message):
+        await connect_po(message, message.text)
 
     @dp.message(F.photo)
     async def on_photo(message: Message):

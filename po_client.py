@@ -611,6 +611,7 @@ class PocketOptionWS:
         self.ssid = ssid.strip()
         self.is_demo = self._detect_demo()
         self._ssid_gen += 1
+        self._authenticated.clear()     # wait_ready() doit attendre la nouvelle session
         self._backoff = BACKOFF_MIN_S
         self._auth_backoff = 0
         self._wake.set()
