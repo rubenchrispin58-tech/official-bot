@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         B2K Auto Pocket Option (démo)
 // @description  Auto-trading sur le compte DÉMO Pocket Option. Signaux aléatoires.
-// @version      1.1.1
+// @version      1.2.0
 // @match        https://pocketoption.com/*
 // @match        https://*.pocketoption.com/*
 // @match        https://po.trade/*
@@ -162,9 +162,36 @@
   function build() {
     if (ui.box || !document.body) return;
     const btn = "border:0;border-radius:8px;padding:11px;font:600 15px system-ui;color:#fff;width:100%;margin-top:8px;";
-    ui.box = el("div", "position:fixed;left:8px;top:90px;width:232px;z-index:2147483647;background:#14181f;color:#e9edf3;border:1px solid #38414f;border-radius:12px;padding:12px;font:14px system-ui;box-sizing:border-box;", null, document.body);
+    // Petite bulle déplaçable : elle ne cache plus la page. Un appui ouvre le panneau.
+    ui.dot = el("div", "position:fixed;width:46px;height:46px;border-radius:50%;z-index:2147483647;background:#0e0e11;border:3px solid #9a9aa4;display:flex;align-items:center;justify-content:center;font-size:22px;box-sizing:border-box;touch-action:none;user-select:none;-webkit-user-select:none;cursor:pointer;", "🤖", document.body);
+    ui.dot.id = "b2k-dot";
+    ui.box = el("div", "position:fixed;left:50%;top:50%;transform:translate(-50%,-50%);width:260px;max-height:86vh;overflow:auto;z-index:2147483647;background:#0e0e11;color:#f3f3f5;border:1px solid #6b1420;border-radius:14px;padding:14px;font:14px system-ui;box-sizing:border-box;display:none;", null, document.body);
     ui.box.id = "b2k-auto";
-    ui.title = el("div", "font-weight:700;cursor:pointer;padding:2px 0;", "", ui.box);
+    const place = (x, y) => {
+      ui.dot.style.left = Math.min(Math.max(4, x), innerWidth - 50) + "px";
+      ui.dot.style.top = Math.min(Math.max(4, y), innerHeight - 50) + "px";
+    };
+    let pos = null, drag = null;
+    try { pos = JSON.parse(localStorage.getItem("b2kDot")); } catch (_) {}
+    place(pos ? pos[0] : 6, pos ? pos[1] : innerHeight * 0.44);
+    ui.dot.onpointerdown = (e) => { drag = { x: e.clientX, y: e.clientY, l: ui.dot.offsetLeft, t: ui.dot.offsetTop, moved: false }; try { ui.dot.setPointerCapture(e.pointerId); } catch (_) {} };
+    ui.dot.onpointermove = (e) => {
+      if (!drag) return;
+      const dx = e.clientX - drag.x, dy = e.clientY - drag.y;
+      if (Math.abs(dx) + Math.abs(dy) > 8) drag.moved = true;
+      if (drag.moved) place(drag.l + dx, drag.t + dy);
+    };
+    ui.dot.onpointerup = () => {
+      if (!drag) return;
+      if (drag.moved) { try { localStorage.setItem("b2kDot", JSON.stringify([ui.dot.offsetLeft, ui.dot.offsetTop])); } catch (_) {} }
+      else ui.box.style.display = ui.box.style.display === "none" ? "block" : "none";
+      drag = null;
+    };
+    ui.dot.onpointercancel = () => { drag = null; };
+    const head = el("div", "display:flex;justify-content:space-between;align-items:center;gap:8px;", null, ui.box);
+    ui.title = el("div", "font-weight:700;", "", head);
+    ui.close = el("button", "border:0;background:transparent;color:#9a9aa4;font-size:22px;padding:2px 8px;", "✕", head);
+    ui.close.onclick = () => { ui.box.style.display = "none"; };
     ui.copy = el("button", btn + "background:#1d8a53;", "📋 Copier la clé pour Telegram", ui.box);
     ui.msg = el("div", "margin-top:8px;line-height:1.4;", "", ui.box);
     ui.more = el("button", btn + "background:transparent;color:#9fb0c6;padding:6px;font-weight:400;", "Trader ici, dans Safari ▾", ui.box);
@@ -215,6 +242,7 @@
   function render() {
     if (!ui.box) return;
     const ok = ready();
+    ui.dot.style.borderColor = ok ? "#2fd089" : current && current.demo === false ? "#ff1f33" : "#9a9aa4";
     ui.title.textContent = `🤖 B2K · ${ok ? "🟢 Connecté (démo)" : current && current.demo === false ? "🔴 Compte réel" : "⚪ Non connecté"}`;
     ui.msg.textContent = st.note;
     ui.info.textContent = `${st.opened}/${cfg.max} trades · ${st.wins} ✅ ${st.losses} ❌\nBilan : ${st.pnl >= 0 ? "+" : ""}${st.pnl.toFixed(2)} $\nSignaux aléatoires`;
@@ -222,5 +250,5 @@
     ui.go.style.background = st.running ? "#b3363e" : "#1d8a53";
     for (const i of ui.inputs) i.disabled = st.running;
   }
-  setInterval(() => { if (ui.box && !ui.box.isConnected && document.body) document.body.appendChild(ui.box); build(); }, 1000);
+  setInterval(() => { if (ui.box && !ui.box.isConnected && document.body) document.body.append(ui.dot, ui.box); build(); }, 1000);
 })();

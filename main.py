@@ -1,5 +1,5 @@
 import asyncio
-import datetime
+import base64
 import hashlib
 import hmac
 import io
@@ -14,19 +14,23 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import parse_qsl
 
+import aiohttp
 from aiohttp import web
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import Command, CommandStart
 from aiogram.types import (
+    BotCommand,
+    BotCommandScopeChat,
     BufferedInputFile,
     CallbackQuery,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
-    LinkPreviewOptions,
+    InputMediaPhoto,
     Message,
     WebAppInfo,
 )
-from PIL import Image, ImageDraw
+from cryptography.fernet import Fernet, InvalidToken
+from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
 from po_client import POError, PocketOptionWS, validate_ssid
 
@@ -37,7 +41,9 @@ BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 if "REMPLACE" in BOT_TOKEN.upper():   # valeur provisoire : le serveur web tourne, le bot attend le vrai token
     BOT_TOKEN = ""
 PORT = int(os.getenv("PORT", "10000"))
-WEBAPP_URL = os.getenv("WEBAPP_URL", "").strip()
+PUBLIC_URL = os.getenv("RENDER_EXTERNAL_URL", "").strip().rstrip("/")   # fourni tout seul par Render
+WEBAPP_URL = os.getenv("WEBAPP_URL", "").strip() or PUBLIC_URL
+KEEP_ALIVE = os.getenv("KEEP_ALIVE", "1").strip() != "0"   # empêche Render gratuit de s'endormir
 
 ADMIN_USERNAME = "b2k_ruben"
 # Seul cet ID Telegram a l'auto-trading et les commandes admin (un pseudo peut changer de main, pas un ID).
@@ -66,7 +72,7 @@ MARKET_PICKS = [
     "CAC40",
 ]
 ALL_PAIRS = OTC_PAIRS + MARKET_PICKS
-TIMEFRAMES = {"S5": 5, "S15": 15, "S30": 30, "M1": 60}
+TIMEFRAMES = {"S5": 5, "S15": 15, "S30": 30, "M1": 60, "M5": 300}
 
 # Paire affichée dans le bot -> code d'actif Pocket Option.
 # Les paires OTC sont standard ; vérifie les 4 marchés réels (Bitcoin, Ethereum, 100 GBP, CAC40)
@@ -102,7 +108,6 @@ def _env_float(name: str, default: float) -> float:
 # Sécurités auto-trading
 AUTO_MAX_STAKE = _env_float("AUTO_MAX_STAKE", 100.0)          # plafond de mise (martingale incluse)
 ALLOW_REAL_ACCOUNT = os.getenv("ALLOW_REAL_ACCOUNT", "").strip() == "1"  # compte réel interdit par défaut
-AUTO_MAX_LOSS = _env_float("AUTO_MAX_LOSS", 10.0)              # perte maximale par session, en $
 RESULT_GRACE_S = 40                                            # attente du résultat après l'expiration
 
 
@@ -111,6 +116,7 @@ def default_session() -> dict:
     return {
         "opened": 0, "wins": 0, "losses": 0, "ties": 0, "unknown": 0,
         "pnl": 0.0, "loss_streak": 0, "lat_sum": 0.0, "lat_n": 0,
+        "marks": "",   # un caractère par trade : W, L, T ou ?
     }
 
 
@@ -124,6 +130,12 @@ def default_autotrade() -> dict:
         "pair": "EUR/USD OTC",   # paire et durée jouées par la boucle automatique
         "tf": "M1",
         "chat_id": None,          # où envoyer les notifications de la boucle
+        "continuous": True,       # enchaîne les sessions sans s'arrêter (compte démo seulement)
+        "loss_limit": 10.0,       # arrêt quand la perte depuis le lancement atteint ce montant ($)
+        "run_pnl": 0.0,           # résultat depuis le dernier lancement
+        "sessions": 0,
+        "total_pnl": 0.0,
+        "total_trades": 0,
         "session": default_session(),
     }
 
@@ -131,6 +143,7 @@ def default_autotrade() -> dict:
 class PersistentState:
     def __init__(self, path: Path):
         self.path = path
+        self.dirty = False      # changement pas encore copié dans la sauvegarde Telegram
         self.data = {
             "lang": {},             # str(uid) -> "fr" | "en"
             "used_trials": {},      # str(uid) -> int
@@ -163,6 +176,7 @@ class PersistentState:
             log.warning("Erreur lecture %s : %s", self.path, exc)
 
     def save(self):
+        self.dirty = True
         try:
             self.path.write_text(json.dumps(self.data, ensure_ascii=False, indent=2), encoding="utf-8")
         except Exception as exc:
@@ -173,20 +187,36 @@ store = PersistentState(STATE_FILE)
 
 
 # ───────────────────────────── Visuels /set_photo_* ─────────────────────────────
+BANNERS = {   # slot -> (titre, couleur)
+    "menu": ("B2K SIGNAL", (255, 31, 51)),
+    "auto": ("AUTO-TRADING", (255, 31, 51)),
+    "signal": ("SIGNAL", (255, 31, 51)),
+    "buy": ("BUY", (34, 200, 120)),
+    "sell": ("SELL", (255, 138, 77)),
+}
+
+
 def build_default_banner(kind: str) -> bytes:
-    w, h = 900, 300
-    if kind == "buy":
-        bg, accent = (12, 42, 31), (34, 197, 94)
-    elif kind == "sell":
-        bg, accent = (48, 16, 24), (239, 68, 68)
-    else:
-        bg, accent = (15, 23, 42), (59, 130, 246)
-    img = Image.new("RGB", (w, h), bg)
+    title, accent = BANNERS.get(kind, BANNERS["menu"])
+    w, h = 1000, 400
+    glow = Image.new("RGB", (w, h), (5, 5, 6))
+    ImageDraw.Draw(glow).ellipse([450, -260, 1150, 240], fill=tuple(c // 3 for c in accent))
+    img = glow.filter(ImageFilter.GaussianBlur(110))
     draw = ImageDraw.Draw(img)
-    draw.rectangle([14, 14, w - 14, h - 14], outline=accent, width=5)
-    draw.rectangle([46, 68, w - 46, h - 68], fill=(24, 34, 52), outline=accent, width=2)
-    draw.rectangle([100, 135, w - 100, 175], fill=(40, 52, 74))
-    draw.rectangle([100, 135, 100 + int((w - 200) * 0.75), 175], fill=accent)
+    # Bougies : elles montent pour BUY, descendent pour SELL.
+    rng = random.Random(kind)
+    drift = {"buy": -13, "sell": 13}.get(kind, -5)
+    y = {"buy": 290.0, "sell": 120.0}.get(kind, 240.0)
+    for i in range(15):
+        o = y
+        y = min(330, max(70, y + drift + rng.uniform(-34, 34)))
+        top, bot, x = min(o, y), max(max(o, y), min(o, y) + 6), 560 + i * 28
+        col = accent if (y < o) != (kind == "sell") else (62, 62, 70)
+        draw.line([x + 8, top - rng.randint(8, 26), x + 8, bot + rng.randint(8, 26)], fill=col, width=2)
+        draw.rectangle([x, top, x + 16, bot], fill=col)
+    font = ImageFont.load_default(size=78 if len(title) < 9 else 60)
+    draw.text((56, 200), title, font=font, fill=(245, 245, 247), anchor="lm")
+    draw.rectangle([58, 262, 178, 268], fill=accent)
     buf = io.BytesIO()
     img.save(buf, format="PNG")
     return buf.getvalue()
@@ -219,94 +249,159 @@ def parse_photo_cmd(text: str) -> str | None:
     return None
 
 
-# ───────────────────────────── Auto-Suppression Sécurisée ─────────────────────────────
+# ───────────────────────────── Un seul message par discussion ─────────────────────────────
 class ChatCleaner:
+    """Le bot garde UN message par discussion : il le modifie au lieu d'en envoyer d'autres.
+
+    Chaque écran est une photo avec légende : la bulle, donc les boutons, prend toute la largeur.
+    """
+
     def __init__(self):
-        self.last_bot_msg: dict[int, int] = {}
+        self.screen: dict[int, tuple[int, str]] = {}   # chat -> (message_id, visuel affiché)
+        self.view: dict[int, str] = {}                 # chat -> écran affiché ("auto", ...)
+        self.file_ids: dict[str, str] = {}             # visuel -> file_id Telegram (évite de renvoyer l'image)
+        self.keep: set[int] = set()                    # messages à ne jamais effacer (sauvegarde)
+        self._locks: dict[int, asyncio.Lock] = {}
 
-    async def purge_previous(self, bot: Bot, chat_id: int):
-        prev_id = self.last_bot_msg.pop(chat_id, None)
-        if prev_id:
+    async def _photo(self, bot: Bot, slot: str):
+        return self.file_ids.get(slot) or await get_slot_photo(bot, slot)
+
+    def _remember(self, chat_id: int, msg, slot: str) -> None:
+        self.screen[chat_id] = (msg.message_id, slot)
+        if getattr(msg, "photo", None):
+            self.file_ids[slot] = msg.photo[-1].file_id
+
+    async def show(
+        self, bot: Bot, chat_id: int, text: str,
+        reply_markup: InlineKeyboardMarkup | None = None,
+        slot: str = "menu", view: str = "", fresh: bool = False,
+    ) -> None:
+        """Affiche un écran. fresh=True : nouveau message (donc notification), l'ancien est effacé."""
+        text = text[:1024]
+        async with self._locks.setdefault(chat_id, asyncio.Lock()):
+            self.view[chat_id] = view
+            cur = self.screen.get(chat_id)
+            if cur and not fresh:
+                try:
+                    if cur[1] == slot:
+                        await bot.edit_message_caption(
+                            chat_id=chat_id, message_id=cur[0], caption=text, reply_markup=reply_markup)
+                    else:
+                        msg = await bot.edit_message_media(
+                            chat_id=chat_id, message_id=cur[0], reply_markup=reply_markup,
+                            media=InputMediaPhoto(media=await self._photo(bot, slot), caption=text))
+                        self._remember(chat_id, msg, slot)
+                    return
+                except Exception as exc:
+                    if "not modified" in str(exc):
+                        return
+                    if "retry after" in str(exc).lower():      # trop de modifications : la prochaine passera
+                        return
+            self.screen.pop(chat_id, None)
             try:
-                await bot.delete_message(chat_id=chat_id, message_id=prev_id)
-            except Exception:
-                pass
+                msg = await bot.send_photo(
+                    chat_id=chat_id, photo=await self._photo(bot, slot), caption=text, reply_markup=reply_markup)
+                self._remember(chat_id, msg, slot)
+            except Exception as exc:
+                log.warning("Erreur envoi chat %s : %s", chat_id, exc)
+            if cur:
+                try:
+                    await bot.delete_message(chat_id=chat_id, message_id=cur[0])
+                except Exception:
+                    pass
 
-    async def send_clean(
-        self,
-        bot: Bot,
-        chat_id: int,
-        text: str,
-        reply_markup: InlineKeyboardMarkup | None = None,
-    ) -> Message | None:
-        await self.purge_previous(bot, chat_id)
-        try:
-            msg = await bot.send_message(
-                chat_id=chat_id,
-                text=text,
-                reply_markup=reply_markup,
-                link_preview_options=LinkPreviewOptions(is_disabled=True),
-            )
-            self.last_bot_msg[chat_id] = msg.message_id
-            return msg
-        except Exception as exc:
-            log.warning("Erreur envoi message chat %s : %s", chat_id, exc)
-            return None
-
-    async def send_photo_clean(
-        self,
-        bot: Bot,
-        chat_id: int,
-        photo: BufferedInputFile,
-        caption: str,
-        reply_markup: InlineKeyboardMarkup | None = None,
-    ) -> Message | None:
-        await self.purge_previous(bot, chat_id)
-        try:
-            msg = await bot.send_photo(
-                chat_id=chat_id,
-                photo=photo,
-                caption=caption,
-                reply_markup=reply_markup,
-            )
-            self.last_bot_msg[chat_id] = msg.message_id
-            return msg
-        except Exception as exc:
-            log.warning("Erreur envoi photo chat %s : %s", chat_id, exc)
-            return None
-
-    async def edit_clean(
-        self,
-        bot: Bot,
-        chat_id: int,
-        message_id: int,
-        text: str,
-        reply_markup: InlineKeyboardMarkup | None = None,
-    ) -> Message | None:
-        try:
-            msg = await bot.edit_message_text(
-                chat_id=chat_id,
-                message_id=message_id,
-                text=text,
-                reply_markup=reply_markup,
-                link_preview_options=LinkPreviewOptions(is_disabled=True),
-            )
-            self.last_bot_msg[chat_id] = msg.message_id
-            return msg
-        except Exception:
-            return await self.send_clean(bot, chat_id, text, reply_markup=reply_markup)
+    async def sweep(self, bot: Bot, chat_id: int, last_id: int, count: int = 300) -> None:
+        """Efface les anciens messages (Telegram l'autorise pendant 48 h). La sauvegarde est gardée."""
+        self.screen.pop(chat_id, None)
+        ids = [i for i in range(last_id, max(0, last_id - count), -1) if i not in self.keep]
+        for k in range(0, len(ids), 100):
+            try:
+                await bot.delete_messages(chat_id=chat_id, message_ids=ids[k:k + 100])
+            except Exception as exc:
+                log.info("Nettoyage partiel : %s", exc)
 
 
 cleaner = ChatCleaner()
+
+
+# ───────────────────────────── Sauvegarde chiffrée dans Telegram ─────────────────────────────
+class Backup:
+    """Render gratuit efface tout au redémarrage. La clé Pocket Option et les réglages sont donc
+    gardés dans un message épinglé chez l'admin, chiffrés avec une clé tirée du BOT_TOKEN."""
+
+    HEADER = "🔐 Sauvegarde du bot (chiffrée). Ne l'efface pas.\n"
+
+    def __init__(self):
+        self.fernet = Fernet(base64.urlsafe_b64encode(hashlib.sha256(f"b2k:{BOT_TOKEN}".encode()).digest()))
+        self.msg_id: int | None = None
+
+    def _text(self, ssid: str) -> str:
+        data = {
+            "ssid": ssid, "autotrade": store.data["autotrade"],
+            "lang": access.get_lang(ADMIN_ID), "photos": store.data["photo_file_ids"],
+            "screen": cleaner.screen.get(ADMIN_ID),
+        }
+        return self.HEADER + self.fernet.encrypt(json.dumps(data, separators=(",", ":")).encode()).decode()
+
+    async def save(self, bot: Bot, ssid: str) -> None:
+        if not ssid:
+            return
+        store.dirty = False
+        text = self._text(ssid)
+        if len(text) > 4096:
+            log.warning("Sauvegarde trop longue (%s caractères), non envoyée", len(text))
+            return
+        if self.msg_id:
+            try:
+                await bot.edit_message_text(text, chat_id=ADMIN_ID, message_id=self.msg_id)
+                return
+            except Exception as exc:
+                if "not modified" in str(exc):
+                    return
+                log.info("Sauvegarde recréée : %s", exc)
+        try:
+            msg = await bot.send_message(ADMIN_ID, text, disable_notification=True)
+            self.msg_id = msg.message_id
+            cleaner.keep = {msg.message_id}
+            await bot.pin_chat_message(ADMIN_ID, msg.message_id, disable_notification=True)
+        except Exception as exc:
+            log.warning("Sauvegarde impossible : %s", exc)
+
+    async def load(self, bot: Bot) -> str:
+        """Relit la sauvegarde. Retourne la clé Pocket Option, ou une chaîne vide."""
+        for _ in range(3):
+            try:
+                pinned = (await bot.get_chat(ADMIN_ID)).pinned_message
+                break
+            except Exception as exc:
+                log.info("Lecture de la sauvegarde : %s", exc)
+                await asyncio.sleep(2)
+        else:
+            return ""
+        text = getattr(pinned, "text", None) or ""
+        if not text.startswith(self.HEADER):
+            return ""
+        self.msg_id = pinned.message_id
+        cleaner.keep = {pinned.message_id}
+        try:
+            data = json.loads(self.fernet.decrypt(text[len(self.HEADER):].strip().encode()))
+        except (InvalidToken, ValueError):
+            log.warning("Sauvegarde illisible (BOT_TOKEN changé ?)")
+            return ""
+        store.data["autotrade"] = data["autotrade"]
+        store.data["photo_file_ids"].update(data.get("photos") or {})
+        store._ensure_defaults()
+        access.set_lang(ADMIN_ID, data.get("lang", "fr"))
+        if data.get("screen"):
+            cleaner.screen[ADMIN_ID] = tuple(data["screen"])
+        log.info("Sauvegarde relue")
+        return data.get("ssid", "")
 
 
 # ───────────────────────────── Accès & Vérification 10$ ─────────────────────────────
 class AccessManager:
     def __init__(self):
         self.awaiting_photo: dict[int, str] = {}
-
-    def has_saved_lang(self, uid: int) -> bool:
-        return str(uid) in store.data["lang"]
 
     def get_lang(self, uid: int) -> str:
         return store.data["lang"].get(str(uid), "fr")
@@ -418,7 +513,7 @@ class MarketAnalyzer:
         self.trackers: dict[str, dict[str, SeriesTracker]] = {}
         for pair in ALL_PAIRS:
             base, scale = self.SEEDS[pair]
-            tf_mult = {"S5": 0.65, "S15": 1.0, "S30": 1.35, "M1": 1.75}
+            tf_mult = {"S5": 0.65, "S15": 1.0, "S30": 1.35, "M1": 1.75, "M5": 2.6}
             self.trackers[pair] = {
                 tf: SeriesTracker(sec, base, scale * tf_mult[tf])
                 for tf, sec in TIMEFRAMES.items()
@@ -505,6 +600,23 @@ class AutoTrader:
         self.last_latency_ms: int | None = None
         self._loop_failures = 0
         self._loop_opened: int | None = None         # trades ouverts avant la dernière tentative
+        self.balance: float | None = None            # solde annoncé par Pocket Option
+        self.current: str = ""                       # trade en cours, en une ligne
+        self.last_line: str = ""                     # dernier résultat ou dernière alerte
+        self._warned_key = False
+        po.add_listener(self._on_po_event)
+
+    def _on_po_event(self, event: str, payload) -> None:
+        if event not in ("successupdateBalance", "updateBalance") or not isinstance(payload, dict):
+            return
+        if payload.get("isDemo") is not None and int(payload["isDemo"]) != int(self.po.is_demo):
+            return
+        for key in ("balance", "demoBalance" if self.po.is_demo else "liveBalance"):
+            try:
+                self.balance = float(payload[key])
+                return
+            except (KeyError, TypeError, ValueError):
+                continue
 
     # ---------- état ----------
     @property
@@ -522,7 +634,7 @@ class AutoTrader:
         return int(self.sess["opened"]) >= self.max_trades()
 
     def loss_limit_hit(self) -> bool:
-        return float(self.sess["pnl"]) <= -AUTO_MAX_LOSS
+        return float(self.cfg["run_pnl"]) <= -float(self.cfg["loss_limit"])
 
     def next_choice(self, key: str) -> None:
         """Passe à la paire OTC ou à la durée suivante (boutons du menu)."""
@@ -542,11 +654,17 @@ class AutoTrader:
         self.cfg["session"] = default_session()
         store.save()
 
+    def reset_stats(self) -> None:
+        self.cfg.update(total_pnl=0.0, total_trades=0, sessions=0, run_pnl=0.0)
+        self.history.clear()
+        self.last_line = ""
+        self.new_session()
+
     def set_enabled(self, on: bool, lang: str) -> str | None:
         """Active / désactive. Retourne un message d'erreur si c'est refusé."""
         if on:
             if self.po.status == "no_ssid":
-                return tr(lang, "PO_SSID manquant dans les variables Render.", "PO_SSID is missing in Render variables.")
+                return tr(lang, "Compte pas encore connecté : colle d'abord la clé copiée depuis Safari.", "Account not connected yet: paste the key copied from Safari first.")
             if not self.po.is_demo and not ALLOW_REAL_ACCOUNT:
                 return tr(
                     lang,
@@ -556,6 +674,8 @@ class AutoTrader:
             if self.session_finished() or self.loss_limit_hit():
                 self.new_session()
             self._loop_failures, self._loop_opened = 0, None
+            self.cfg["run_pnl"] = 0.0
+            self.last_line = ""
         self.cfg["enabled"] = on
         store.save()
         return None
@@ -572,110 +692,80 @@ class AutoTrader:
         self.cfg["mult"] = round(max(1.1, min(float(x), 5.0)), 2)
         store.save()
 
+    def set_loss_limit(self, x: float) -> None:
+        self.cfg["loss_limit"] = round(max(1.0, min(float(x), 10000.0)), 2)
+        store.save()
+
     def set_martingale(self, on: bool) -> None:
         self.cfg["martingale"] = bool(on)
         self.sess["loss_streak"] = 0
         store.save()
 
     # ---------- affichage ----------
-    def po_status_text(self, lang: str) -> str:
-        demo = "DEMO" if self.po.is_demo else tr(lang, "RÉEL", "REAL")
+    def marks_text(self) -> str:
+        s, n = self.sess, self.max_trades()
+        done = "".join({"W": "✅", "L": "❌", "T": "➖"}.get(m, "❔") for m in s.get("marks", ""))
+        if n > 15:
+            return f"{s['opened']}/{n} ({s['wins']} ✅ {s['losses']} ❌)"
+        return done + "▫️" * max(0, n - len(s.get("marks", "")))
+
+    def connection_line(self, lang: str) -> str:
+        kind = tr(lang, "démo", "demo") if self.po.is_demo else tr(lang, "RÉEL", "REAL")
         return {
-            "ready": f"✅ {tr(lang, 'connecté', 'connected')} ({demo})",
-            "connecting": f"⏳ {tr(lang, 'connexion...', 'connecting...')}",
-            "authenticating": f"⏳ {tr(lang, 'authentification...', 'authenticating...')}",
-            "auth_refused": f"❌ {tr(lang, 'SSID refusé ou expiré', 'SSID refused or expired')}",
-            "disconnected": f"🔌 {tr(lang, 'déconnecté (reconnexion auto)', 'disconnected (auto-reconnect)')}",
-            "no_ssid": f"⚠️ {tr(lang, 'PO_SSID manquant', 'PO_SSID missing')}",
-        }.get(self.po.status, self.po.status)
+            "ready": tr(lang, f"✅ Votre compte est connecté avec succès ({kind})", f"✅ Your account is connected ({kind})"),
+            "auth_refused": tr(lang, "❌ Clé expirée : recopie-la depuis Safari et colle-la ici", "❌ Key expired: copy it again from Safari and paste it here"),
+            "no_ssid": tr(lang, "🔑 Compte non connecté : colle ici la clé copiée depuis Safari", "🔑 Not connected: paste here the key copied from Safari"),
+        }.get(self.po.status, tr(lang, "⏳ Connexion à Pocket Option...", "⏳ Connecting to Pocket Option..."))
 
     def menu_text(self, lang: str) -> str:
         c, s = self.cfg, self.sess
-        state = "🟢 ON" if c["enabled"] else "🔴 OFF"
-        mg = f"ON x{c['mult']:g}" if c["martingale"] else "OFF"
-        counts = tr(
-            lang,
-            f"{s['wins']}G · {s['losses']}P · {s['ties']}É",
-            f"{s['wins']}W · {s['losses']}L · {s['ties']}T",
-        )
+        if self.current:
+            state = f"🚀 {self.current}"
+        elif c["enabled"]:
+            state = tr(lang, "🟢 Auto-trading actif", "🟢 Auto-trading running")
+        else:
+            state = tr(lang, "⏹ Auto-trading arrêté", "⏹ Auto-trading stopped")
         lines = [
-            tr(lang, "🤖 Auto-Trading Pocket Option", "🤖 Pocket Option Auto-Trading"),
-            "",
-            f"• {tr(lang, 'État', 'Status')} : {state}",
-            f"• {tr(lang, 'Compte PO', 'PO account')} : {self.po_status_text(lang)}",
-            f"• Session : {s['opened']}/{c['max_trades']} trades ({counts}) | P&L {money(s['pnl'], True)}",
-            f"• {tr(lang, 'Mise de base', 'Base stake')} : {money(c['base_stake'])}",
-            f"• Martingale : {mg}",
-            f"• {tr(lang, 'Boucle auto', 'Auto loop')} : {c['pair']} {c['tf']} | {tr(lang, 'arrêt à', 'stops at')} -{money(AUTO_MAX_LOSS)}",
-            f"• {tr(lang, 'Prochaine mise', 'Next stake')} : {money(self.current_stake())}",
-            "",
-            tr(
-                lang,
-                "Un seul trade à la fois • signaux ADMIN uniquement • signaux ALÉATOIRES pour l'instant (mode test).",
-                "One trade at a time • ADMIN signals only • signals are RANDOM for now (test mode).",
-            ),
-            tr(
-                lang,
-                "Valeurs exactes : /stake 2 · /maxtrades 10 · /mult 2",
-                "Exact values: /stake 2 · /maxtrades 10 · /mult 2",
-            ),
+            self.connection_line(lang), "",
+            f"💰 {tr(lang, 'Solde actuel', 'Balance')} : {money(self.balance) if self.balance is not None else '...'}",
+            f"📈 {tr(lang, 'Profit de la session', 'Session profit')} : {money(s['pnl'], True)}",
+            f"🏆 {tr(lang, 'Profit total', 'Total profit')} : {money(c['total_pnl'], True)} ({c['total_trades']} trades)",
+            "", f"{self.marks_text()}", state,
         ]
-        if s.get("lat_n"):
-            avg = float(s["lat_sum"]) / int(s["lat_n"])
-            lines.insert(9, f"• {tr(lang, 'Latence moy. ordre', 'Avg order latency')} : {avg:.0f} ms ({s['lat_n']})")
-        if self.po.status in ("no_ssid", "auth_refused"):
-            lines += [
-                "",
-                tr(
-                    lang,
-                    "🔑 Pas encore connecté : colle ici la clé copiée depuis Safari (elle sera effacée).",
-                    "🔑 Connect your demo account: send /ssid then the Pocket Option auth message (it will be deleted).",
-                ),
-            ]
+        if self.last_line:
+            lines.append(self.last_line)
+        lines += [
+            "",
+            f"{tr(lang, 'Prochaine mise', 'Next stake')} : {money(self.current_stake())}. "
+            + tr(lang, f"Arrêt à -{money(c['loss_limit'])} de perte.", f"Stops at -{money(c['loss_limit'])}."),
+            tr(lang, "🎲 Sens des trades aléatoire (test).", "🎲 Trade direction is random (test)."),
+        ]
         return "\n".join(lines)
 
     def kb(self, lang: str) -> InlineKeyboardMarkup:
         c = self.cfg
-        on = bool(c["enabled"])
-        rows: list[list[InlineKeyboardButton]] = [
-            [
-                InlineKeyboardButton(
-                    text=tr(lang, "🔴 Désactiver", "🔴 Turn OFF") if on else tr(lang, "🟢 Activer", "🟢 Turn ON"),
-                    callback_data="at:toggle",
-                )
-            ],
-            [
-                InlineKeyboardButton(text="➖", callback_data="at:max:-1"),
-                InlineKeyboardButton(text=f"{c['max_trades']} trades", callback_data="at:noop"),
-                InlineKeyboardButton(text="➕", callback_data="at:max:+1"),
-            ],
-            [
-                InlineKeyboardButton(text="➖", callback_data="at:stake:-1"),
-                InlineKeyboardButton(text=f"{tr(lang, 'Mise', 'Stake')} {money(c['base_stake'])}", callback_data="at:noop"),
-                InlineKeyboardButton(text="➕", callback_data="at:stake:+1"),
-            ],
-            [
-                InlineKeyboardButton(text=f"💱 {c['pair']}", callback_data="at:pair"),
-                InlineKeyboardButton(text=f"⏱️ {c['tf']}", callback_data="at:tf"),
-            ],
-            [InlineKeyboardButton(text=f"♟️ Martingale : {'ON' if c['martingale'] else 'OFF'}", callback_data="at:mg")],
+        b = lambda text, data: InlineKeyboardButton(text=text, callback_data=data)
+        step = lambda label, key, d: [b("➖", f"at:{key}:-{d}"), b(label, "at:noop"), b("➕", f"at:{key}:+{d}")]
+        rows = [
+            [b(tr(lang, "⏹ Arrêter", "⏹ Stop") if c["enabled"] else tr(lang, "▶️ Lancer l'auto-trading", "▶️ Start auto-trading"), "at:toggle")],
+            [b(f"💱 {c['pair']}", "at:pair"), b(f"⏱ {c['tf']}", "at:tf")],
+            step(f"{tr(lang, 'Mise', 'Stake')} {money(c['base_stake'])}", "stake", 1),
+            step(f"{c['max_trades']} trades", "max", 1),
+            step(f"{tr(lang, 'Perte max', 'Max loss')} {money(c['loss_limit'])}", "loss", 5),
+            [b(f"♾ {tr(lang, 'Continu', 'Non-stop')} : {'ON' if c['continuous'] else 'OFF'}", "at:cont"),
+             b(f"♟ Martingale : {'ON' if c['martingale'] else 'OFF'}", "at:mg")],
         ]
         if c["martingale"]:
-            rows.append(
-                [
-                    InlineKeyboardButton(text="➖", callback_data="at:mult:-0.5"),
-                    InlineKeyboardButton(text=f"x{c['mult']:g}", callback_data="at:noop"),
-                    InlineKeyboardButton(text="➕", callback_data="at:mult:+0.5"),
-                ]
-            )
-        rows.append(
-            [
-                InlineKeyboardButton(text=tr(lang, "🔄 Nouvelle session", "🔄 New session"), callback_data="at:reset"),
-                InlineKeyboardButton(text=tr(lang, "♻️ Rafraîchir", "♻️ Refresh"), callback_data="at:menu"),
-            ]
-        )
-        rows.append([InlineKeyboardButton(text="⬅️ Menu", callback_data="go:home")])
+            rows.append(step(f"x{c['mult']:g}", "mult", 0.5))
+        rows.append([b(tr(lang, "🔄 Actualiser", "🔄 Refresh"), "at:menu"), b(tr(lang, "🧹 Remettre à zéro", "🧹 Reset"), "at:reset")])
+        rows.append([b(tr(lang, "⬅️ Menu", "⬅️ Menu"), "go:home")])
         return InlineKeyboardMarkup(inline_keyboard=rows)
+
+    async def draw(self, chat_id: int, lang: str, fresh: bool = False) -> None:
+        """Met à jour l'écran Auto. Sans fresh, on ne dérange pas quelqu'un qui regarde un autre écran."""
+        if self.bot is None or (not fresh and cleaner.view.get(chat_id) != "auto"):
+            return
+        await cleaner.show(self.bot, chat_id, self.menu_text(lang), self.kb(lang), slot="auto", view="auto", fresh=fresh)
 
     # ---------- API du mini-app ----------
     def snapshot(self) -> dict:
@@ -688,6 +778,10 @@ class AutoTrader:
             "base_stake": float(c["base_stake"]),
             "martingale": bool(c["martingale"]),
             "mult": float(c["mult"]),
+            "pair": c["pair"], "tf": c["tf"],
+            "continuous": bool(c["continuous"]), "loss_limit": float(c["loss_limit"]),
+            "balance": self.balance, "total_pnl": round(float(c["total_pnl"]), 2),
+            "total_trades": int(c["total_trades"]), "current": self.current,
             "next_stake": self.current_stake(),
             "max_stake_cap": AUTO_MAX_STAKE,
             "in_flight": self.in_flight,
@@ -695,6 +789,7 @@ class AutoTrader:
                 "opened": int(s["opened"]), "wins": int(s["wins"]), "losses": int(s["losses"]),
                 "ties": int(s["ties"]), "unknown": int(s.get("unknown", 0)),
                 "pnl": round(float(s["pnl"]), 2), "loss_streak": int(s["loss_streak"]),
+                "marks": s.get("marks", ""),
                 "lat_avg_ms": round(float(s.get("lat_sum", 0.0)) / n) if n else None,
             },
             "last_latency_ms": self.last_latency_ms,
@@ -712,6 +807,19 @@ class AutoTrader:
                 self.set_base_stake(float(data["base_stake"]))
             if "mult" in data:
                 self.set_mult(float(data["mult"]))
+            if "loss_limit" in data:
+                self.set_loss_limit(float(data["loss_limit"]))
+            if "pair" in data:
+                if data["pair"] not in OTC_PAIRS:
+                    return "Paire inconnue"
+                self.cfg["pair"] = data["pair"]
+            if "tf" in data:
+                if data["tf"] not in TIMEFRAMES:
+                    return "Durée inconnue"
+                self.cfg["tf"] = data["tf"]
+            if "continuous" in data:
+                self.cfg["continuous"] = data["continuous"] is True
+            store.save()
             if "martingale" in data:
                 if not isinstance(data["martingale"], bool):
                     return "martingale doit être true ou false"
@@ -724,15 +832,12 @@ class AutoTrader:
         """Signal venu du mini-app : exécuté comme un signal du bot (mêmes règles et mêmes notifications)."""
         if pair not in PO_ASSETS or tf not in TIMEFRAMES or direction not in ("BUY", "SELL"):
             return False, "bad_request"
-        if not self.cfg["enabled"]:
-            return False, "auto_off"
         if self.bot is None:
             return False, "bot_not_ready"
         if self.in_flight:
             return False, "in_flight"
         if self.session_finished():
-            await self._finish_session(self.bot, chat_id, lang)
-            return False, "session_finished"
+            self.new_session()
         if not self.po.authenticated:
             return False, "po_" + self.po.status
         self.in_flight = True   # créneau réservé tout de suite : un 2e envoi sera refusé (in_flight)
@@ -751,15 +856,14 @@ class AutoTrader:
             await self._finish_session(self.bot, chat_id, lang)
             return
         if self.loss_limit_hit():
-            await self._notify(
-                self.bot, chat_id,
-                tr(lang, f"🛑 Perte maximale de la session atteinte ({money(AUTO_MAX_LOSS)}).",
-                   f"🛑 Session loss limit reached ({money(AUTO_MAX_LOSS)})."),
-            )
-            await self._finish_session(self.bot, chat_id, lang)
+            await self._finish_session(self.bot, chat_id, lang, loss=True)
             return
         if not self.po.authenticated:
+            if self.po.status == "auth_refused" and not self._warned_key:
+                self._warned_key = True          # prévenir une seule fois ; reprise automatique avec une nouvelle clé
+                await self.draw(chat_id, lang, fresh=True)
             return
+        self._warned_key = False
         if self._loop_opened is not None:
             self._loop_failures = self._loop_failures + 1 if int(self.sess["opened"]) == self._loop_opened else 0
         if self._loop_failures >= 3:
@@ -785,9 +889,6 @@ class AutoTrader:
                 log.exception("Erreur dans la boucle automatique")
 
     # ---------- exécution ----------
-    def wants_signal(self, uid: int | None) -> bool:
-        return bool(self.cfg["enabled"]) and access.is_admin(uid)
-
     def spawn(self, bot: Bot, chat_id: int, lang: str, card: SignalCard, reserved: bool = False) -> None:
         t_signal = time.perf_counter()
         task = asyncio.create_task(self._handle_signal(bot, chat_id, lang, card, t_signal, reserved))
@@ -795,11 +896,9 @@ class AutoTrader:
         task.add_done_callback(self._tasks.discard)
 
     async def _notify(self, bot: Bot, chat_id: int, text: str) -> None:
-        # send_message direct (pas le "cleaner") : les notifications de trade ne doivent jamais être effacées.
-        try:
-            await bot.send_message(chat_id, text, link_preview_options=LinkPreviewOptions(is_disabled=True))
-        except Exception as exc:
-            log.warning("Notification Telegram impossible : %s", exc)
+        """Alerte importante : l'écran Auto est renvoyé en nouveau message, avec le texte dedans."""
+        self.last_line = text
+        await self.draw(chat_id, access.get_lang(chat_id), fresh=True)
 
     async def _handle_signal(
         self, bot: Bot, chat_id: int, lang: str, card: SignalCard, t_signal: float, reserved: bool = False
@@ -807,7 +906,7 @@ class AutoTrader:
         # reserved=True : le créneau (in_flight) a déjà été pris par submit_signal (mini-app).
         running = False
         try:
-            if not self.cfg["enabled"]:
+            if not self.cfg["enabled"] and not reserved:
                 return
             if self.in_flight and not reserved:
                 await self._notify(
@@ -833,6 +932,7 @@ class AutoTrader:
         finally:
             if running or reserved:
                 self.in_flight = False
+                self.current = ""
 
     async def _trade(self, bot: Bot, chat_id: int, lang: str, card: SignalCard, asset: str, t_signal: float) -> None:
         c = self.cfg
@@ -848,7 +948,8 @@ class AutoTrader:
         try:
             await self.po.wait_ready(5)
         except POError as exc:
-            await self._notify(bot, chat_id, f"⚠️ Auto-trade : {exc}. " + tr(lang, "Trade ignoré.", "Trade skipped."))
+            self.last_line = f"⚠️ {exc}"
+            await self.draw(chat_id, lang)
             return
 
         stake = self.current_stake()
@@ -857,11 +958,8 @@ class AutoTrader:
         try:
             order = await self.po.open_order(asset, stake, action, duration)
         except POError as exc:
-            await self._notify(
-                bot, chat_id,
-                f"❌ {tr(lang, 'Ordre non ouvert', 'Order not opened')} ({card.pair} {card.tf}) : {exc}\n"
-                + tr(lang, "(non compté dans la session)", "(not counted in the session)"),
-            )
+            self.last_line = f"⚠️ {tr(lang, 'Ordre non ouvert', 'Order not opened')} : {exc}"
+            await self.draw(chat_id, lang)
             return
 
         s = self.sess
@@ -873,18 +971,8 @@ class AutoTrader:
         self.last_latency_ms = round(order.latency_ms)
         log.info("Auto-trade %s %s %s : latence PO %.0f ms, signal->ordre %.0f ms", card.pair, card.action, card.tf, order.latency_ms, total_ms)
         store.save()
-        demo = "DEMO" if self.po.is_demo else tr(lang, "RÉEL", "REAL")
-        await self._notify(
-            bot, chat_id,
-            f"🚀 {tr(lang, 'Trade ouvert', 'Trade opened')} ({n}/{c['max_trades']})\n"
-            f"• {tr(lang, 'Paire', 'Pair')} : {card.pair}\n"
-            f"• {tr(lang, 'Sens', 'Side')} : {card.action} ({action})\n"
-            f"• {tr(lang, 'Mise', 'Stake')} : {money(stake)}\n"
-            f"• {tr(lang, 'Durée', 'Duration')} : {duration}s ({card.tf})\n"
-            f"• {tr(lang, 'Compte', 'Account')} : {demo}\n"
-            f"• ⏱️ {tr(lang, 'Latence PO (envoi → confirmation)', 'PO latency (send → ack)')} : {order.latency_ms:.0f} ms\n"
-            f"• ⏱️ {tr(lang, 'Signal → ordre confirmé', 'Signal → order confirmed')} : {total_ms:.0f} ms",
-        )
+        self.current = f"{card.action} {card.pair} {money(stake)}, {card.tf}"
+        await self.draw(chat_id, lang)
 
         try:
             res = await self.po.wait_result(order.id, duration + RESULT_GRACE_S)
@@ -908,6 +996,12 @@ class AutoTrader:
         else:
             s["ties"] += 1
             head = f"➖ {tr(lang, 'ÉGALITÉ (mise remboursée)', 'TIE (stake refunded)')}"
+        mark = {"win": "W", "loss": "L", "tie": "T"}.get(res.outcome if res else "", "?")
+        s["marks"] = s.get("marks", "") + mark
+        net = res.net if res and mark != "?" else 0.0
+        c["run_pnl"] = round(float(c["run_pnl"]) + net, 2)
+        c["total_pnl"] = round(float(c["total_pnl"]) + net, 2)
+        c["total_trades"] = int(c["total_trades"]) + 1
         store.save()
         self.history.appendleft({
             "ts": int(time.time()), "n": n, "pair": card.pair, "tf": card.tf, "dir": card.action,
@@ -916,35 +1010,33 @@ class AutoTrader:
             "latency_ms": round(order.latency_ms), "total_ms": round(total_ms),
         })
 
-        finished = self.session_finished()
-        lines = [
-            head,
-            f"• Trade {n}/{c['max_trades']} : {card.pair} {card.action} {card.tf}",
-            tr(lang,
-               f"• Bilan : {s['wins']} gain(s) / {s['losses']} perte(s) / {s['ties']} égalité(s) | P&L {money(s['pnl'], True)}",
-               f"• Summary: {s['wins']} win(s) / {s['losses']} loss(es) / {s['ties']} tie(s) | P&L {money(s['pnl'], True)}"),
-        ]
-        if not finished and c["enabled"]:
-            lines.append(f"• {tr(lang, 'Prochaine mise', 'Next stake')} : {money(self.current_stake())}")
-        await self._notify(bot, chat_id, "\n".join(lines))
-
-        if finished:
+        self.current = ""
+        self.last_line = head
+        if self.session_finished():
             await self._finish_session(bot, chat_id, lang)
+        else:
+            await self.draw(chat_id, lang)
 
-    async def _finish_session(self, bot: Bot, chat_id: int, lang: str) -> None:
+    async def _finish_session(self, bot: Bot, chat_id: int, lang: str, loss: bool = False) -> None:
         c, s = self.cfg, self.sess
+        c["sessions"] = int(c["sessions"]) + 1
+        result = money(s["pnl"], True)
+        if c["enabled"] and c["continuous"] and self.po.is_demo and not loss and not self.loss_limit_hit():
+            self.last_line = tr(lang, f"🏁 Session {c['sessions']} terminée : {result}. La suivante a démarré.",
+                                f"🏁 Session {c['sessions']} finished: {result}. Next one started.")
+            self.new_session()
+            self._loop_opened = None
+            await self.draw(chat_id, lang)
+            return
         c["enabled"] = False
         store.save()
-        extra = f" • ⚠️ {s['unknown']} ?" if s["unknown"] else ""
-        await self._notify(
-            bot, chat_id,
-            f"🏁 {tr(lang, 'Session terminée', 'Session finished')} : {s['opened']}/{c['max_trades']} trades\n"
-            + tr(lang,
-                 f"• Gains : {s['wins']} • Pertes : {s['losses']} • Égalités : {s['ties']}{extra}\n",
-                 f"• Wins: {s['wins']} • Losses: {s['losses']} • Ties: {s['ties']}{extra}\n")
-            + f"• P&L : {money(s['pnl'], True)}\n"
-            + tr(lang, "🔴 Auto-Trading désactivé automatiquement.", "🔴 Auto-Trading turned off automatically."),
-        )
+        if loss or self.loss_limit_hit():
+            text = tr(lang, f"🛑 Perte maximale atteinte ({money(c['run_pnl'], True)}). Auto-trading arrêté.",
+                      f"🛑 Max loss reached ({money(c['run_pnl'], True)}). Auto-trading stopped.")
+        else:
+            text = tr(lang, f"🏁 Session terminée : {result} après {s['opened']} trades.",
+                      f"🏁 Session finished: {result} after {s['opened']} trades.")
+        await self._notify(bot, chat_id, text)
 
 
 # ───────────────────────────── Serveur Web ─────────────────────────────
@@ -1019,6 +1111,7 @@ async def api_auto_config(request: web.Request):
         return web.json_response({"ok": False, "error": "JSON invalide"}, status=400)
     at: AutoTrader = request.app["autotrader"]
     problem = at.apply_config(data)
+    await at.draw(int(user["id"]), access.get_lang(user["id"]))
     if problem:
         return web.json_response({"ok": False, "error": problem}, status=400)
     return web.json_response(at.snapshot())
@@ -1036,6 +1129,7 @@ async def api_auto_toggle(request: web.Request):
     problem = at.set_enabled(data["on"], access.get_lang(user["id"]))
     if problem:
         return web.json_response({"ok": False, "error": problem}, status=409)
+    await at.draw(int(user["id"]), access.get_lang(user["id"]))
     return web.json_response(at.snapshot())
 
 
@@ -1044,7 +1138,8 @@ async def api_auto_reset(request: web.Request):
     if err:
         return err
     at: AutoTrader = request.app["autotrader"]
-    at.new_session()
+    at.reset_stats()
+    await at.draw(int(user["id"]), access.get_lang(user["id"]))
     return web.json_response(at.snapshot())
 
 
@@ -1062,7 +1157,10 @@ async def api_auto_ssid(request: web.Request):
             {"ok": False, "error": "Compte RÉEL refusé (ALLOW_REAL_ACCOUNT=1 pour l'autoriser). Utilise le compte démo."},
             status=400,
         )
-    request.app["autotrader"].po.set_ssid(raw)
+    at: AutoTrader = request.app["autotrader"]
+    at.balance = None
+    at.po.set_ssid(raw)
+    store.dirty = True      # la boucle de sauvegarde copie la clé dans Telegram
     return web.json_response({"ok": True})
 
 
@@ -1094,43 +1192,17 @@ def lang_kb() -> InlineKeyboardMarkup:
 
 
 def home_kb(lang: str, is_admin: bool = False) -> InlineKeyboardMarkup:
-    rows: list[list[InlineKeyboardButton]] = [
-        [InlineKeyboardButton(text="⚡ Get signal", callback_data="go:market")],
-    ]
+    rows = [[InlineKeyboardButton(text=tr(lang, "⚡ Obtenir un signal", "⚡ Get signal"), callback_data="go:market")]]
     if is_admin:
         rows.append([InlineKeyboardButton(text="🤖 Auto-Trading", callback_data="at:menu")])
     if WEBAPP_URL.startswith("https://"):
         rows.append([InlineKeyboardButton(text="📱 Mini-App", web_app=WebAppInfo(url=WEBAPP_URL))])
-    if lang == "en":
-        rows.extend([
-            [
-                InlineKeyboardButton(text="💎 Account", callback_data="go:account"),
-            ],
-            [
-                InlineKeyboardButton(text="🔗 Link & Promo", url=PARTNER_LINK),
-                InlineKeyboardButton(text="👑 Admin", url=ADMIN_URL),
-            ],
-            [
-                InlineKeyboardButton(text="❓ FAQ", callback_data="go:faq"),
-                InlineKeyboardButton(text="🆘 Support", callback_data="go:support"),
-            ],
-            [InlineKeyboardButton(text="🌐 FR / EN", callback_data="go:lang")],
-        ])
-    else:
-        rows.extend([
-            [
-                InlineKeyboardButton(text="💎 Mon compte", callback_data="go:account"),
-            ],
-            [
-                InlineKeyboardButton(text="🔗 Lien & Promo", url=PARTNER_LINK),
-                InlineKeyboardButton(text="👑 Admin", url=ADMIN_URL),
-            ],
-            [
-                InlineKeyboardButton(text="❓ FAQ", callback_data="go:faq"),
-                InlineKeyboardButton(text="🆘 Support", callback_data="go:support"),
-            ],
-            [InlineKeyboardButton(text="🌐 FR / EN", callback_data="go:lang")],
-        ])
+    rows += [
+        [InlineKeyboardButton(text="🆘 Support", callback_data="go:support"),
+         InlineKeyboardButton(text="❓ FAQ", callback_data="go:faq")],
+        [InlineKeyboardButton(text=tr(lang, "🔗 Lien partenaire", "🔗 Partner link"), url=PARTNER_LINK),
+         InlineKeyboardButton(text="🌐 FR / EN", callback_data="go:lang")],
+    ]
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
@@ -1163,36 +1235,17 @@ def pairs_kb(cat: str, lang: str) -> InlineKeyboardMarkup:
 
 
 def tf_kb(pair: str, lang: str) -> InlineKeyboardMarkup:
-    back_txt = "⬅️ Pairs" if lang == "en" else "⬅️ Paires"
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
-            [
-                InlineKeyboardButton(text="⏱️ S5", callback_data=f"gen:{pair}:S5"),
-                InlineKeyboardButton(text="⏱️ S15", callback_data=f"gen:{pair}:S15"),
-            ],
-            [
-                InlineKeyboardButton(text="⏱️ S30", callback_data=f"gen:{pair}:S30"),
-                InlineKeyboardButton(text="⏱️ M1", callback_data=f"gen:{pair}:M1"),
-            ],
-            [InlineKeyboardButton(text=back_txt, callback_data="go:market")],
-        ]
-    )
+    b = [InlineKeyboardButton(text=f"⏱ {t}", callback_data=f"gen:{pair}:{t}") for t in TIMEFRAMES]
+    back = InlineKeyboardButton(text=tr(lang, "⬅️ Paires", "⬅️ Pairs"), callback_data="go:market")
+    return InlineKeyboardMarkup(inline_keyboard=[b[:3], b[3:], [back]])
 
 
 def result_kb(pair: str, tf: str, lang: str) -> InlineKeyboardMarkup:
-    again_txt = "🔁 Another signal" if lang == "en" else "🔁 Nouveau signal"
-    sig_txt = "⚡ Get signal" if lang == "en" else "⚡ Get signal"
-    home_txt = "🏠 Menu" if lang == "en" else "🏠 Menu"
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
-            [InlineKeyboardButton(text=again_txt, callback_data=f"gen:{pair}:{tf}")],
-            [
-                InlineKeyboardButton(text=sig_txt, callback_data="go:market"),
-                InlineKeyboardButton(text="👑 Admin", url=ADMIN_URL),
-            ],
-            [InlineKeyboardButton(text=home_txt, callback_data="go:home")],
-        ]
-    )
+    b = lambda text, data: InlineKeyboardButton(text=text, callback_data=data)
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [b(tr(lang, "🔁 Nouveau signal", "🔁 Another signal"), f"gen:{pair}:{tf}")],
+        [b(tr(lang, "💱 Autre paire", "💱 Other pair"), "go:market"), b("🏠 Menu", "go:home")],
+    ])
 
 
 def back_home_kb(lang: str) -> InlineKeyboardMarkup:
@@ -1228,348 +1281,322 @@ async def run_bot(autotrader: AutoTrader):
     bot = Bot(token=BOT_TOKEN)
     autotrader.bot = bot
     dp = Dispatcher()
+    backup = Backup()
 
+    # ---------- reprise après un redémarrage ----------
+    saved = await backup.load(bot)
+    if saved:
+        autotrader.po.set_ssid(saved)
+        if autotrader.cfg["enabled"] and autotrader.cfg.get("chat_id"):
+            lang0 = access.get_lang(ADMIN_ID)
+            autotrader.last_line = tr(lang0, "♻️ Le serveur a redémarré, je reprends.", "♻️ Server restarted, resuming.")
+            await autotrader.draw(autotrader.cfg["chat_id"], lang0, fresh=True)
+
+    async def backup_loop() -> None:
+        while True:
+            await asyncio.sleep(30)
+            if store.dirty:
+                await backup.save(bot, autotrader.po.ssid)
+
+    async def set_commands() -> None:
+        base = [
+            BotCommand(command="start", description="Menu / Langue"),
+            BotCommand(command="signal", description="Obtenir un signal"),
+            BotCommand(command="support", description="Support"),
+        ]
+        try:
+            await bot.set_my_commands(base)
+            await bot.set_my_commands(
+                [base[0], BotCommand(command="auto", description="Auto-Trading"), base[1],
+                 BotCommand(command="clean", description="Effacer les anciens messages"), base[2]],
+                scope=BotCommandScopeChat(chat_id=ADMIN_ID),
+            )
+        except Exception as exc:
+            log.info("Commandes du menu non enregistrées : %s", exc)
+
+    # ---------- les messages envoyés au bot sont effacés une fois traités ----------
+    async def tidy(handler, event: Message, data):
+        try:
+            return await handler(event, data)
+        finally:
+            if event.chat.type == "private":
+                try:
+                    await event.delete()
+                except Exception:
+                    pass
+
+    dp.message.outer_middleware(tidy)
+
+    # ---------- écrans ----------
+    async def show_lang(cid: int) -> None:
+        await cleaner.show(bot, cid, "🌐 Choisis ta langue / Choose your language", lang_kb())
+
+    async def show_home(cid: int, uid: int) -> None:
+        lang = access.get_lang(uid)
+        await cleaner.show(bot, cid, start_welcome_text(lang), home_kb(lang, access.is_admin(uid)))
+
+    async def show_market(cid: int, lang: str) -> None:
+        await cleaner.show(bot, cid, tr(lang, "📊 Choisis le marché", "📊 Choose a market"), market_kb(lang), slot="signal")
+
+    async def show_support(cid: int, lang: str) -> None:
+        text = tr(lang, f"🆘 Support\n\nÉcris directement à @{ADMIN_USERNAME}.", f"🆘 Support\n\nMessage @{ADMIN_USERNAME} directly.")
+        await cleaner.show(bot, cid, text, back_home_kb(lang))
+
+    async def show_auto(cid: int, uid: int, fresh: bool = False) -> None:
+        lang = access.get_lang(uid)
+        await cleaner.show(bot, cid, autotrader.menu_text(lang), autotrader.kb(lang), slot="auto", view="auto", fresh=fresh)
+
+    def user_id(message: Message) -> int:
+        return message.from_user.id if message.from_user else 0
+
+    # ---------- commandes ----------
     @dp.message(CommandStart())
     async def on_start(message: Message):
-        uid = message.from_user.id if message.from_user else 0
-        if access.has_saved_lang(uid):
-            lang = access.get_lang(uid)
-            photo = await get_slot_photo(bot, "menu")
-            await cleaner.send_photo_clean(bot, message.chat.id, photo, start_welcome_text(lang), reply_markup=home_kb(lang, access.is_admin(uid)))
-            return
-        await cleaner.send_clean(
-            bot,
-            message.chat.id,
-            "🌐 Choisis une langue / Choose a language :",
-            reply_markup=lang_kb(),
-        )
+        await cleaner.sweep(bot, message.chat.id, message.message_id)
+        await show_lang(message.chat.id)
 
-    async def send_auto_menu(chat_id: int, lang: str, edit_id: int | None = None) -> None:
-        text, kb = autotrader.menu_text(lang), autotrader.kb(lang)
-        if edit_id is not None:
-            await cleaner.edit_clean(bot, chat_id, edit_id, text, reply_markup=kb)
-        else:
-            await cleaner.send_clean(bot, chat_id, text, reply_markup=kb)
+    @dp.message(Command("clean"))
+    async def on_clean(message: Message):
+        await cleaner.sweep(bot, message.chat.id, message.message_id)
+        await show_home(message.chat.id, user_id(message))
 
-    def first_number(message: Message) -> float | None:
-        parts = (message.text or "").split()
-        if len(parts) < 2:
-            return None
-        try:
-            return float(parts[1].replace(",", "."))
-        except ValueError:
-            return None
+    @dp.message(Command("signal"))
+    async def on_signal(message: Message):
+        await show_market(message.chat.id, access.get_lang(user_id(message)))
 
-    # NB : ces commandes doivent rester AVANT le handler F.text, sinon on_text les intercepte.
+    @dp.message(Command("support"))
+    async def on_support(message: Message):
+        await show_support(message.chat.id, access.get_lang(user_id(message)))
+
     @dp.message(Command("auto"))
     async def on_auto(message: Message):
-        uid = message.from_user.id if message.from_user else 0
-        if not access.is_admin(uid):
-            return
-        await send_auto_menu(message.chat.id, access.get_lang(uid))
+        if access.is_admin(user_id(message)):
+            await show_auto(message.chat.id, ADMIN_ID, fresh=True)
 
-    @dp.message(Command("stake"))
-    async def on_stake(message: Message):
-        uid = message.from_user.id if message.from_user else 0
-        if not access.is_admin(uid):
+    # Valeurs exactes : /stake 2, /maxtrades 10, /mult 2, /loss 20
+    @dp.message(Command("stake", "maxtrades", "mult", "loss"))
+    async def on_value(message: Message):
+        if not access.is_admin(user_id(message)):
             return
-        val = first_number(message)
-        if val is None:
-            await cleaner.send_clean(bot, message.chat.id, "Usage : /stake <montant>  (min 1)")
-            return
-        autotrader.set_base_stake(val)
-        await send_auto_menu(message.chat.id, access.get_lang(uid))
+        name, _, raw = (message.text or "").lstrip("/").partition(" ")
+        setters = {"stake": autotrader.set_base_stake, "maxtrades": lambda v: autotrader.set_max_trades(int(v)),
+                   "mult": autotrader.set_mult, "loss": autotrader.set_loss_limit}
+        try:
+            setters[name.split("@")[0]](float(raw.replace(",", ".")))
+        except (ValueError, OverflowError, KeyError):
+            autotrader.last_line = f"⚠️ Exemple : /{name} 2"
+        await show_auto(message.chat.id, ADMIN_ID)
 
-    @dp.message(Command("maxtrades"))
-    async def on_maxtrades(message: Message):
-        uid = message.from_user.id if message.from_user else 0
-        if not access.is_admin(uid):
-            return
-        val = first_number(message)
-        if val is None:
-            await cleaner.send_clean(bot, message.chat.id, "Usage : /maxtrades <nombre>")
-            return
-        autotrader.set_max_trades(int(val))
-        await send_auto_menu(message.chat.id, access.get_lang(uid))
-
-    @dp.message(Command("mult"))
-    async def on_mult(message: Message):
-        uid = message.from_user.id if message.from_user else 0
-        if not access.is_admin(uid):
-            return
-        val = first_number(message)
-        if val is None:
-            await cleaner.send_clean(bot, message.chat.id, "Usage : /mult <multiplicateur>  (ex: 2)")
-            return
-        autotrader.set_mult(val)
-        await send_auto_menu(message.chat.id, access.get_lang(uid))
-
+    # ---------- connexion du compte ----------
     async def connect_po(message: Message, raw: str) -> None:
         """Reçoit la clé copiée depuis Safari, se connecte et dit clairement si ça marche."""
-        if not access.is_admin(message.from_user.id if message.from_user else None):
-            await message.answer("🔒 Réservé à l'admin. N'envoie jamais cette clé à quelqu'un : elle ouvre ton compte.")
-            return
         cid = message.chat.id
-        lang = access.get_lang(message.from_user.id)
-        try:
-            await message.delete()   # le message contient ton identifiant de session : on l'efface
-        except Exception:
-            pass
+        if not access.is_admin(user_id(message)):
+            await cleaner.show(bot, cid, "🔒 Réservé à l'admin.\n\nN'envoie jamais cette clé à quelqu'un : elle ouvre ton compte.", back_home_kb("fr"))
+            return
+        lang = access.get_lang(ADMIN_ID)
         raw = raw.strip()
-        err = validate_ssid(raw)
-        if err:
-            await cleaner.send_clean(bot, cid, f"❌ {err}")
+        problem = validate_ssid(raw)
+        if not problem and not PocketOptionWS(ssid=raw).is_demo and not ALLOW_REAL_ACCOUNT:
+            problem = tr(lang, "Compte RÉEL refusé. Passe sur le compte démo et copie la clé à nouveau.",
+                         "REAL account refused. Switch to the demo account and copy the key again.")
+        if problem:
+            autotrader.last_line = f"❌ {problem}"
+            await show_auto(cid, ADMIN_ID)
             return
-        if not PocketOptionWS(ssid=raw).is_demo and not ALLOW_REAL_ACCOUNT:
-            await cleaner.send_clean(
-                bot, cid,
-                tr(lang, "❌ Compte RÉEL refusé. Passe sur le compte démo et copie la clé à nouveau.",
-                   "❌ REAL account refused. Switch to the demo account and copy the key again."),
-            )
-            return
-        await cleaner.send_clean(bot, cid, tr(lang, "⏳ Connexion à Pocket Option...", "⏳ Connecting to Pocket Option..."))
+        autotrader.balance = None
+        autotrader.last_line = ""
         autotrader.po.set_ssid(raw)
+        await cleaner.show(bot, cid, tr(lang, "⏳ Connexion à Pocket Option...", "⏳ Connecting to Pocket Option..."), slot="auto")
         try:
             await autotrader.po.wait_ready(25)
+            await asyncio.sleep(1)                       # laisse arriver le solde
+            await backup.save(bot, autotrader.po.ssid)   # la clé survivra au prochain redémarrage
         except POError:
-            reason = (
-                tr(lang, "clé refusée ou expirée. Recharge la page Pocket Option et copie-la à nouveau.",
-                   "key refused or expired. Reload the Pocket Option page and copy it again.")
-                if autotrader.po.status == "auth_refused"
-                else tr(lang, "Pocket Option ne répond pas au serveur.", "Pocket Option is not answering the server.")
-            )
-            await cleaner.send_clean(bot, cid, f"❌ {tr(lang, 'Bot non connecté', 'Bot not connected')} : {reason}")
-            return
-        await bot.send_message(cid, tr(lang, "✅ BOT CONNECTÉ à ton compte démo Pocket Option.",
-                                       "✅ BOT CONNECTED to your Pocket Option demo account."))
-        await send_auto_menu(cid, lang)
+            pass                                         # l'écran Auto affiche l'état exact
+        await show_auto(cid, ADMIN_ID, fresh=True)
 
     @dp.message(Command("ssid"))
     async def on_ssid(message: Message):
-        if not access.is_admin(message.from_user.id if message.from_user else None):
-            return
         parts = (message.text or "").split(None, 1)
-        if len(parts) < 2:
-            await cleaner.send_clean(bot, message.chat.id, "Colle ici la clé copiée depuis Safari.")
-            return
-        await connect_po(message, parts[1])
+        if len(parts) == 2:
+            await connect_po(message, parts[1])
 
-    # La clé collée seule, sans /ssid devant.
-    @dp.message(F.text.startswith('42["auth"'))
+    @dp.message(F.text.startswith('42["auth"'))     # la clé collée seule
     async def on_key(message: Message):
         await connect_po(message, message.text)
 
+    # ---------- visuels personnalisés ----------
     @dp.message(F.photo)
     async def on_photo(message: Message):
-        uid = message.from_user.id if message.from_user else 0
+        uid = user_id(message)
         slot = access.awaiting_photo.pop(uid, None)
-        if not slot:
-            return
-        if not access.is_admin(uid):
-            await cleaner.send_clean(bot, message.chat.id, "Commande reservee a l'admin.")
+        if not slot or not access.is_admin(uid):
             return
         largest = message.photo[-1]
-        store.data["photo_file_ids"][slot] = largest.file_id
         buf = io.BytesIO()
         await bot.download(largest.file_id, destination=buf)
         (ASSETS_DIR / f"{slot}.jpg").write_bytes(buf.getvalue())
+        store.data["photo_file_ids"][slot] = largest.file_id
         store.save()
-        await cleaner.send_clean(bot, message.chat.id, f"✅ Photo '{slot}' enregistree.")
+        cleaner.file_ids.pop(slot, None)
+        await show_home(message.chat.id, uid)
 
     @dp.message(F.text)
     async def on_text(message: Message):
-        uid = message.from_user.id if message.from_user else 0
-        lang = access.get_lang(uid)
-        txt = (message.text or "").strip()
-
-        slot = parse_photo_cmd(txt)
-        if slot:
-            if not access.is_admin(uid):
-                return
+        uid = user_id(message)
+        slot = parse_photo_cmd(message.text or "")
+        if slot and access.is_admin(uid):
             access.awaiting_photo[uid] = slot
-            await cleaner.send_clean(bot, message.chat.id, f"📷 Envoie la photo pour '{slot}' maintenant.")
-            return
+            await cleaner.show(bot, message.chat.id, f"📷 Envoie la photo pour '{slot}'.", back_home_kb("fr"))
 
+    # ---------- boutons ----------
+    async def adopt(callback: CallbackQuery) -> tuple[int, int, str]:
+        """Après un redémarrage, l'écran affiché est celui sur lequel on vient d'appuyer."""
+        uid, cid, mid = callback.from_user.id, callback.message.chat.id, callback.message.message_id
+        cur = cleaner.screen.get(cid)
+        if not cur or cur[0] != mid:
+            cleaner.screen[cid] = (mid, "")
+            if cur:
+                try:
+                    await bot.delete_message(cid, cur[0])
+                except Exception:
+                    pass
+        return uid, cid, access.get_lang(uid)
 
     @dp.callback_query(F.data.startswith("lang:"))
     async def cb_lang(callback: CallbackQuery):
-        uid = callback.from_user.id
-        cid = callback.message.chat.id
-        lang = callback.data.split(":", 1)[1]
-        access.set_lang(uid, lang)
         await callback.answer()
-        photo = await get_slot_photo(bot, "menu")
-        await cleaner.send_photo_clean(bot, cid, photo, start_welcome_text(lang), reply_markup=home_kb(lang, access.is_admin(uid)))
+        uid, cid, _ = await adopt(callback)
+        access.set_lang(uid, "en" if callback.data == "lang:en" else "fr")
+        await show_home(cid, uid)
 
     @dp.callback_query(F.data.startswith("go:"))
     async def cb_go(callback: CallbackQuery):
-        uid = callback.from_user.id
-        cid = callback.message.chat.id
-        lang = access.get_lang(uid)
-        dest = callback.data.split(":", 1)[1]
         await callback.answer()
-
+        uid, cid, lang = await adopt(callback)
+        dest = callback.data.split(":", 1)[1]
         if dest == "lang":
-            await cleaner.send_clean(bot, cid, "🌐 Choisis une langue / Choose a language :", reply_markup=lang_kb())
-        elif dest == "home":
-            photo = await get_slot_photo(bot, "menu")
-            await cleaner.send_photo_clean(bot, cid, photo, start_welcome_text(lang), reply_markup=home_kb(lang, access.is_admin(uid)))
+            await show_lang(cid)
         elif dest == "market":
-            prompt = "📊 Choose a market:" if lang == "en" else "📊 Choisis le marche :"
-            await cleaner.send_clean(bot, cid, prompt, reply_markup=market_kb(lang))
-        elif dest == "account":
-            st = access.status_text(uid, lang)
-            if lang == "en":
-                txt = f"💎 Account\n• ID: {uid}\n• Status: {st}\n• Promo: {PROMO_CODE}\n• Link: {PARTNER_LINK}"
-            else:
-                txt = f"💎 Mon compte\n• ID : {uid}\n• Statut : {st}\n• Promo : {PROMO_CODE}\n• Lien : {PARTNER_LINK}"
-            await cleaner.send_clean(bot, cid, txt, reply_markup=back_home_kb(lang))
-        elif dest == "faq":
-            utc_now = datetime.datetime.now(datetime.timezone.utc).strftime("%H:%M:%S")
-            if lang == "en":
-                txt = (
-                    "❓ FAQ & Market Guide\n\n"
-                    "• TEST signals: simulated prices and random direction, no real market analysis.\n"
-                    f"• Server time (UTC): {utc_now}\n"
-                    "• Risk guide: keep position sizes controlled, avoid chasing losses, and remember no signal is 100% guaranteed."
-                )
-            else:
-                txt = (
-                    "❓ FAQ & Guide Marche\n\n"
-                    "• Signaux de TEST : prix simulés et sens aléatoire, aucune vraie analyse du marché.\n"
-                    f"• Heure de reference (UTC) : {utc_now}\n"
-                    "• Repere : garde des mises raisonnables, ne force pas apres une perte, et garde a l'esprit qu'aucun signal n'est garanti a 100%."
-                )
-            await cleaner.send_clean(bot, cid, txt, reply_markup=back_home_kb(lang))
+            await show_market(cid, lang)
         elif dest == "support":
-            txt = (
-                f"🆘 Support\n• Contact direct : @{ADMIN_USERNAME}\n• Lien : {ADMIN_URL}"
-                if lang == "fr"
-                else f"🆘 Support\n• Direct contact: @{ADMIN_USERNAME}\n• Link: {ADMIN_URL}"
-            )
-            await cleaner.send_clean(bot, cid, txt, reply_markup=back_home_kb(lang))
+            await show_support(cid, lang)
+        elif dest == "faq":
+            await cleaner.show(bot, cid, tr(
+                lang,
+                "❓ FAQ\n\n• Les signaux sont des TESTS : prix simulés et sens aléatoire, aucune vraie analyse du marché.\n"
+                "• Ne mise pas d'argent réel dessus : sur la durée, un tirage au hasard fait perdre.\n"
+                "• Entraîne-toi sur un compte démo.",
+                "❓ FAQ\n\n• Signals are TESTS: simulated prices and random direction, no real market analysis.\n"
+                "• Do not stake real money on them: random picks lose over time.\n"
+                "• Practise on a demo account."), back_home_kb(lang))
+        else:
+            await show_home(cid, uid)
 
     @dp.callback_query(F.data.startswith("cat:"))
     async def cb_cat(callback: CallbackQuery):
-        uid = callback.from_user.id
-        cid = callback.message.chat.id
-        lang = access.get_lang(uid)
-        cat = callback.data.split(":", 1)[1]
         await callback.answer()
-        label = (
-            "OTC Pairs" if (cat == "OTC" and lang == "en")
-            else ("Paires OTC" if cat == "OTC" else ("Markets" if lang == "en" else "Marches"))
-        )
-        txt = f"Select pair ({label}):" if lang == "en" else f"Choisis une paire ({label}) :"
-        await cleaner.send_clean(bot, cid, txt, reply_markup=pairs_kb(cat, lang))
+        _, cid, lang = await adopt(callback)
+        await cleaner.show(bot, cid, tr(lang, "💱 Choisis une paire", "💱 Choose a pair"),
+                           pairs_kb(callback.data.split(":", 1)[1], lang), slot="signal")
 
     @dp.callback_query(F.data.startswith("pair:"))
     async def cb_pair(callback: CallbackQuery):
-        uid = callback.from_user.id
-        cid = callback.message.chat.id
-        lang = access.get_lang(uid)
-        pair = callback.data.split(":", 1)[1]
         await callback.answer()
-        txt = f"Pair: {pair}\nChoose timeframe:" if lang == "en" else f"Paire : {pair}\nChoisis le timeframe :"
-        await cleaner.send_clean(bot, cid, txt, reply_markup=tf_kb(pair, lang))
+        _, cid, lang = await adopt(callback)
+        pair = callback.data.split(":", 1)[1]
+        if pair in ALL_PAIRS:
+            await cleaner.show(bot, cid, tr(lang, f"{pair}\n\n⏱ Choisis la durée", f"{pair}\n\n⏱ Choose the duration"),
+                               tf_kb(pair, lang), slot="signal")
 
     @dp.callback_query(F.data.startswith("gen:"))
     async def cb_gen(callback: CallbackQuery):
-        uid = callback.from_user.id
-        cid = callback.message.chat.id
-        lang = access.get_lang(uid)
-
-        _, pair, tf = callback.data.split(":", 2)
         await callback.answer()
-
-        wait_txt = "⏳ Wait for the signal, bro • • •" if lang == "en" else "⏳ Attends le signal, frere • • •"
-        msg = await cleaner.send_clean(bot, cid, wait_txt)
-        if not msg:
+        _, cid, lang = await adopt(callback)
+        _, pair, tf = callback.data.split(":", 2)
+        if pair not in ALL_PAIRS or tf not in TIMEFRAMES:
             return
-        await asyncio.sleep(0.7)
-
-        scan_txt = f"🎲 Random draw {pair} [{tf}] • • •" if lang == "en" else f"🎲 Tirage {pair} [{tf}] • • •"
-        msg = await cleaner.edit_clean(bot, cid, msg.message_id, scan_txt)
-        if not msg:
-            return
-        await asyncio.sleep(0.7)
-
+        await cleaner.show(bot, cid, tr(lang, f"🎲 Tirage {pair} {tf}...", f"🎲 Drawing {pair} {tf}..."), slot="signal")
+        await asyncio.sleep(0.9)
         card = analyzer.analyze(pair, tf, lang)
-        badge = "🟢 BUY" if card.action == "BUY" else "🔴 SELL"
-        slot = "buy" if card.action == "BUY" else "sell"
-        photo = await get_slot_photo(bot, slot)
-
-        if lang == "en":
-            final_txt = (
-                f"{badge}\n\n"
-                f"• Pair: {card.pair}\n"
-                f"• Timeframe: {card.tf}\n"
-                "\n🎲 TEST signal: random direction, simulated prices. Do not stake real money on it."
-            )
-        else:
-            final_txt = (
-                f"{badge}\n\n"
-                f"• Paire : {card.pair}\n"
-                f"• Timeframe : {card.tf}\n"
-                "\n🎲 Signal de TEST : sens aléatoire, prix simulés. Ne mise pas d'argent réel dessus."
-            )
-
-        await cleaner.send_photo_clean(bot, cid, photo, final_txt, reply_markup=result_kb(pair, tf, lang))
-
-        # Auto-trading : le signal de l'admin part directement sur Pocket Option (sans confirmation).
-        if autotrader.wants_signal(uid):
-            autotrader.spawn(bot, cid, lang, card)
+        buy = card.action == "BUY"
+        text = (
+            f"{'🟢 BUY' if buy else '🔴 SELL'}\n\n{pair}\n⏱ {tf}\n\n"
+            + tr(lang, "🎲 Signal de TEST : sens aléatoire, prix simulés. Ne mise pas d'argent réel dessus.",
+                 "🎲 TEST signal: random direction, simulated prices. Do not stake real money on it.")
+        )
+        await cleaner.show(bot, cid, text, result_kb(pair, tf, lang), slot="buy" if buy else "sell")
 
     @dp.callback_query(F.data.startswith("at:"))
     async def cb_auto(callback: CallbackQuery):
-        uid = callback.from_user.id
-        lang = access.get_lang(uid)
-        if not access.is_admin(uid):
+        lang = access.get_lang(callback.from_user.id)
+        if not access.is_admin(callback.from_user.id):
             await callback.answer(tr(lang, "Réservé à l'admin.", "Admin only."), show_alert=True)
             return
-        cid = callback.message.chat.id
-        parts = callback.data.split(":")
-        action = parts[1] if len(parts) > 1 else "menu"
-        arg = parts[2] if len(parts) > 2 else ""
-        note = ""
+        _, action, arg = (callback.data + "::").split(":")[:3]
+        if action == "noop":
+            await callback.answer()
+            return
+        c, note = autotrader.cfg, ""
         try:
             if action == "toggle":
-                autotrader.cfg["chat_id"] = cid
-                note = autotrader.set_enabled(not autotrader.cfg["enabled"], lang) or ""
+                c["chat_id"] = callback.message.chat.id
+                note = autotrader.set_enabled(not c["enabled"], lang) or ""
             elif action == "max":
                 autotrader.set_max_trades(autotrader.max_trades() + int(arg))
             elif action == "stake":
-                autotrader.set_base_stake(float(autotrader.cfg["base_stake"]) + float(arg))
+                autotrader.set_base_stake(float(c["base_stake"]) + float(arg))
+            elif action == "loss":
+                autotrader.set_loss_limit(float(c["loss_limit"]) + float(arg))
             elif action == "mult":
-                autotrader.set_mult(float(autotrader.cfg["mult"]) + float(arg))
+                autotrader.set_mult(float(c["mult"]) + float(arg))
             elif action in ("pair", "tf"):
                 autotrader.next_choice(action)
             elif action == "mg":
-                autotrader.set_martingale(not autotrader.cfg["martingale"])
+                autotrader.set_martingale(not c["martingale"])
+            elif action == "cont":
+                c["continuous"] = not c["continuous"]
+                store.save()
             elif action == "reset":
-                autotrader.new_session()
-                note = tr(lang, "Session remise à zéro.", "Session reset.")
+                autotrader.reset_stats()
         except ValueError:
-            note = tr(lang, "Valeur invalide.", "Invalid value.")
-        await callback.answer(note, show_alert=bool(note) and action == "toggle")
-        if action == "noop":
-            return
-        await send_auto_menu(cid, lang, callback.message.message_id)
+            pass
+        await callback.answer(note, show_alert=bool(note))
+        await adopt(callback)
+        await show_auto(callback.message.chat.id, ADMIN_ID)
 
-    while True:
-        try:
-            await dp.start_polling(bot, drop_pending_updates=True)
-            break  # arrêt propre (SIGTERM / SIGINT)
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            err_msg = str(exc)
-            if "Request timeout" in err_msg or "Timeout" in err_msg:
-                log.warning("Timeout reseau temporaire, reprise dans 2s...")
-                await asyncio.sleep(2)
-            else:
-                log.warning("Reconnexion polling dans 4s : %s", exc)
+    helpers = [asyncio.create_task(backup_loop()), asyncio.create_task(set_commands())]
+    try:
+        while True:
+            try:
+                await dp.start_polling(bot, drop_pending_updates=True, close_bot_session=False)
+                break  # arrêt propre (SIGTERM / SIGINT)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                log.warning("Telegram déconnecté, nouvel essai dans 4 s : %s", exc)
                 await asyncio.sleep(4)
+    finally:
+        for t in helpers:
+            t.cancel()
+        if store.dirty:
+            await backup.save(bot, autotrader.po.ssid)
+        await bot.session.close()
+
+
+async def keep_alive() -> None:
+    """Render gratuit s'endort après 15 min sans visite : le bot se rend visite toutes les 10 min."""
+    if not (KEEP_ALIVE and PUBLIC_URL):
+        await asyncio.Event().wait()
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30)) as session:
+        while True:
+            await asyncio.sleep(600)
+            try:
+                async with session.get(f"{PUBLIC_URL}/health") as resp:
+                    await resp.read()
+            except Exception as exc:
+                log.info("Visite de maintien impossible : %s", exc)
 
 
 async def main():
@@ -1595,6 +1622,7 @@ async def main():
         asyncio.create_task(run_bot(autotrader), name="telegram"),
         asyncio.create_task(po.run_forever(), name="pocketoption"),
         asyncio.create_task(autotrader.run_loop(), name="autoloop"),
+        asyncio.create_task(keep_alive(), name="keepalive"),
     ]
     try:
         done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
