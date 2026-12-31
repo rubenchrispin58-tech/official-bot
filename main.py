@@ -32,6 +32,7 @@ from aiogram.types import (
 from cryptography.fernet import Fernet, InvalidToken
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
+import mt5_bot
 import signals
 from po_client import POError, PocketOptionWS, validate_ssid
 
@@ -1831,6 +1832,16 @@ async def keep_alive() -> None:
                 log.info("Visite de maintien impossible : %s", exc)
 
 
+async def run_mt5() -> None:
+    """Le second bot. S'il plante, il est relancé et le bot Pocket Option continue."""
+    while True:
+        try:
+            await mt5_bot.run()
+        except Exception:
+            log.exception("Bot MT5 arrêté, relance dans 30 s")
+        await asyncio.sleep(30)
+
+
 async def main():
     po = PocketOptionWS()
     autotrader = AutoTrader(po)
@@ -1857,6 +1868,7 @@ async def main():
         asyncio.create_task(po.run_forever(), name="pocketoption"),
         asyncio.create_task(autotrader.run_loop(), name="autoloop"),
         asyncio.create_task(keep_alive(), name="keepalive"),
+        asyncio.create_task(run_mt5(), name="mt5"),
     ]
     try:
         done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
